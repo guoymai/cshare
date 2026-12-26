@@ -209,6 +209,7 @@ func linkOrDeref(dest, target, link string) {
 	if err := os.Symlink(filepath.FromSlash(link), target); err == nil {
 		return
 	}
+	_ = os.RemoveAll(target) // drop any partial link left by a failed CreateSymbolicLink
 	if resolved == target {
 		return
 	}
@@ -281,6 +282,9 @@ func copyTree(src, dst string) error {
 			if err != nil {
 				return nil
 			}
+			// A failed CreateSymbolicLink may have left a dangling link at target;
+			// remove it before copying the real content in its place.
+			_ = os.RemoveAll(target)
 			if st.IsDir() {
 				return copyTree(real, target)
 			}

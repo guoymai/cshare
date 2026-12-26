@@ -1,12 +1,12 @@
 {
-  "version": "0.8.5",
-  "commit": "1b551f3",
-  "build_time": "2026-12-26T17:51:47Z",
+  "version": "0.8.6",
+  "commit": "6c76af3",
+  "build_time": "2026-12-26T18:07:45Z",
   "files": [
-    {"os": "darwin", "arch": "amd64", "sha256": "f3688e9d7db4c4f6ea3671e0a25f1f2a93cb5f9890f82606a53e8f3e975feeaf", "size": 9186688, "name": "cshare-darwin-amd64"},
-    {"os": "darwin", "arch": "arm64", "sha256": "4da0d8e9afdcaedcee4969c0d7856f6da9bb7573ba095507c857d5af6ee122dd", "size": 8552322, "name": "cshare-darwin-arm64"},
-    {"os": "windows", "arch": "amd64", "sha256": "d9f08039092997766c7a4c64206f6f10d03e438a6a9730cc5b4f3dbff7c34576", "size": 9204224, "name": "cshare-windows-amd64.exe"},
-    {"os": "linux", "arch": "amd64", "sha256": "b851179cb55d870af05330ab7e24785e7cbf0435c5bd4086e1fa0af78f01d7c9", "size": 8888480, "name": "cshare-linux-amd64"},
-    {"os": "linux", "arch": "arm64", "sha256": "8db4aeeb407cc00b7fa788b63a7d63c3fd0f76df262fe0227336fcadcfc5049f", "size": 8257696, "name": "cshare-linux-arm64"}
+    {"os": "darwin", "arch": "amd64", "sha256": "e258f608a1f09c25b4ceb92297cccd6e1a23f14fb87ee01465dfc48b352da7c9", "size": 9190784, "name": "cshare-darwin-amd64"},
+    {"os": "darwin", "arch": "arm64", "sha256": "9040331fcd03aa6498d2e7c39d9321e3d9c31f4f9a19c75683c7e2b43e7128cd", "size": 8552322, "name": "cshare-darwin-arm64"},
+    {"os": "windows", "arch": "amd64", "sha256": "fa70f0bc33e10e0893ae2c09f911b251e62dfb2136219b3ad7d1cf9392f62529", "size": 9207296, "name": "cshare-windows-amd64.exe"},
+    {"os": "linux", "arch": "amd64", "sha256": "c9087284f8f99d4f7035af48239ea0dac1739fd7a75553e28aed370957769749", "size": 8892576, "name": "cshare-linux-amd64"},
+    {"os": "linux", "arch": "arm64", "sha256": "ab8b309e47c0ea67f7dd5b812c78115656c59042b323cb4a6a7769d751722025", "size": 8257696, "name": "cshare-linux-arm64"}
   ]
 }

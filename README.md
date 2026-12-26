@@ -1,0 +1,304 @@
+# cshare — 局域网 CPU 算力共享（分布式编译 / 批量任务）
+
+把同一局域网里的多台机器（Mac / Windows / Linux）组成一个算力池：
+一条命令提交任务，调度器按 **节点内核数** 切成并发槽位分给每台机器执行，Web 看板实时看节点负载与任务进度。
+
+- 单文件二进制、零依赖（不需要 Python/Docker/Go 运行时），交叉编译到 macOS(arm64/amd64)、Windows(amd64)、Linux(amd64)
+- 任务可按编译单元 / 测试包 / 文件行 **切片并行**（`--items`），自动打包代码（`--sync`）、回收产物（`--artifact` + `--collect`）
+- 节点自动上报 CPU 利用率、内存、负载；任务超时杀进程树、节点失联自动重排
+
+## 你的三台机器与「节点池」
+
+调度按 **池（pool）** 匹配：节点默认属于 `<系统>-<架构>` 池（如 `darwin-arm64`）。
+
+| 机器 | 系统 / 架构 | 池 | 能参与的任务 |
+|---|---|---|---|
+| 本机 | macOS amd64（Intel i5，4 核） | `darwin-amd64` | `--pool darwin-amd64` 或 `--pool any` |
+| Mac mini | macOS arm64（M 系列） | `darwin-arm64` | `--pool darwin-arm64` 或 `--pool any` |
+| Windows 台式机 | windows amd64 | `windows-amd64` | `--pool windows-amd64` 或 `--pool any` |
+
+**硬约束（必读）**：编译出来的二进制只能在 **同一 `系统-架构`** 的机器之间通用。
+所以「一个 C/C++ 项目用三台机器的 CPU 一起编译」在原生工具链下做不到——每一池当前只有一台机器；
+但下面这些可以 **三台一起上（`--pool any`）**：Go 测试/构建、Java 多模块、Python/Node 脚本、数据处理、批量任务、CI 步骤；
+而单机多核编译（如 Mac mini 的 8/10 核）用 `--pool darwin-arm64 -- make -jN` 或切片 `--items` 都能吃满。
+进阶：如果两台 macOS 机器统一用 clang 交叉目标（`-target arm64-apple-macos` / `-target x86_64-apple-macos`）或 `zig cc`，可让不同架构机器编出同一目标产物，再共享同一池。
+
+## 架构
+
+```
+        ┌────────────── cshare master（调度器 + Web 看板 + HTTP API）──────────────┐
+        │  节点注册/心跳 · 池匹配调度 · 任务队列 · 代码包(bundle)/产物(zip) 存储      │
+        └──────────────────────────────────────────────────────────────────────────┘
+             ▲ 长轮询拉任务 / 上报结果 (HTTP)              ▲ CLI: cshare run / status / jobs
+   ┌─────────┴──────────┐                      ┌──────────┴─────────┐
+   │ agent  Mac mini     │   …                  │ agent  Windows 台机 │        ┌────────────┐
+   │ slots = 核数-1(可调) │                      │ slots = 核数-1(可调)│        │ 本机 agent  │
+   │ 每槽一条 pull 循环   │                      │                     │        │ (可选)      │
+   └────────────────────┘                      └─────────────────────┘        └────────────┘
+        任务在 agent 上：下载代码包 → 复制到独立工作目录 runs/<task> → sh -c / cmd /C 执行
+        → 收集 --artifact 文件 → 上传 zip → 上报 stdout/stderr/退出码
+```
+
+- **master**：纯内存状态 + 磁盘缓存（`~/.cshare/master/bundles`、`artifacts`）；`--worker`（默认开）让 master 所在机器自己也当工作节点
+- **agent**：启动即注册，每 3s 心跳（CPU%、内存、负载、运行数），按 `slots` 并发拉任务
+- **任务调度**：FIFO；池匹配规则 `any` / `arm64`（该架构任意系统）/ `darwin-arm64`（精确）
+- **可靠性**：agent 超时未上报 → 杀进程树（进程组 / `taskkill /T`）；节点失联 60s → 运行中任务重排一次，再失联标 `lost`；任务结果幂等上报
+
+## 获取（GitHub）
+
+仓库：<https://github.com/guoymai/cshare>
+
+```bash
+git clone https://github.com/guoymai/cshare.git
+cd cshare
+```
+
+其他机器直接 clone 即可用，**不需要装 Go**：交叉编译好的四平台二进制就在 `dist/`（`cshare-darwin-arm64` / `cshare-darwin-amd64` / `cshare-windows-amd64.exe` / `cshare-linux-amd64`）。改代码后重出 `dist/`：`./build.sh`（需要 Go 1.22+）。
+
+## 快速开始（三台机器部署）
+
+> 假设 Mac mini 常开，作为 master（IP 假设为 `192.168.1.20`，改成你实际的；Mac 上看 IP：`ipconfig getifaddr en0`）。
+> 想用本机当 master 也行：把下面前两步换一下即可（`--worker` 默认会把本机纳入算力）。
+
+**1. 分发二进制**（`cshare/dist/` 目录）
+
+| 机器 | 文件 |
+|---|---|
+| 本机 | `dist/cshare-darwin-amd64` |
+| Mac mini | `dist/cshare-darwin-arm64` |
+| Windows 台式机 | `dist/cshare-windows-amd64.exe` |
+
+拷贝方式随意：`scp`、AirDrop、U 盘。macOS 上第一次运行可能需要 `chmod +x cshare-*`（或右键打开放行 Gatekeeper），Windows 的 exe 可能需要在防火墙提示里点「允许」。
+
+**2. Mac mini —— 启动 master（同时本机也作为算力节点）**
+
+```bash
+./cshare-darwin-arm64 master --token mysecret --name mac-mini
+# 想全核参与：--slots 等于核数（默认 = 核数-1，留 1 核给系统）
+```
+
+终端会打印看板地址，例如 `http://192.168.1.20:7979/?token=mysecret`。首次运行 macOS 可能弹窗询问是否允许接受传入连接，选允许。
+
+**3. Windows 台式机 —— 加入集群**
+
+```bat
+cshare-windows-amd64.exe agent --master http://192.168.1.20:7979 --token mysecret --name win-pc
+```
+
+**4. 本机（Intel Mac）—— 加入集群作为工作节点**
+
+```bash
+./cshare-darwin-amd64 agent --master http://192.168.1.20:7979 --token mysecret --name my-mac
+```
+
+**5. 提交任务（任意一台机器都行，本机最方便）**
+
+```bash
+export CSHARE_MASTER=http://192.168.1.20:7979
+export CSHARE_TOKEN=mysecret
+
+./cshare-darwin-amd64 status                 # 看到 3 个节点 online
+./cshare-darwin-amd64 run -- 'uname -a'      # 单任务：任意有空槽的节点执行，回显 stdout
+```
+
+> 本机也可以单独当 master（不带 Mac mini）：`./cshare-darwin-amd64 master --token mysecret`
+
+## 使用手册
+
+### 1) 通用任务：`cshare run`
+
+```bash
+cshare run -- 'uname -a'                             # 单任务，打印完整 stdout 与退出码
+cshare run --pool any -- 'go version'                # 任意节点
+cshare run --pool darwin-arm64 -- 'make -j8'         # 只发给 Mac mini
+cshare run --timeout 30 -- 'sleep 100'               # 超时被杀，状态 timeout
+```
+
+常用参数：`--master` `--token` `--pool` `--sync DIR` `--dir SUB` `--items FILE` `--artifact GLOB`（可重复）`--collect DIR` `--env K=V`（可重复）`--timeout 秒` `--name 批次名` `--label 任务名` `--wait=false` `--quiet`。
+环境变量 `CSHARE_MASTER` / `CSHARE_TOKEN` 可省掉每次都传 `--master/--token`。
+
+### 2) 切片并行：`--items`
+
+`--items FILE`：每行一个任务项（空行和 `#` 开头忽略），命令里的 `{item}` 或 `{}` 会被替换成该项（自动做 shell 转义，**不要再手动套引号**）。
+
+```bash
+# 22 个独立脚本单元，7 个槽位一起跑
+seq 1 22 > units.txt
+cshare run --items units.txt -- 'sleep 5; echo done {item}'
+```
+
+### 3) 分布式编译（核心用法）：`--sync` + `--items` + `--artifact` + `--collect`
+
+先写一个真实 C 示例（本仓库联调用的就是它）：25 个 `.c`，每个文件一个编译单元。
+
+```bash
+cd myproj
+ls src/*.c > c_files.txt                 # 每行 src/xxx.c
+
+cshare run \
+  --sync . \                             # 打包当前目录上传为代码包（排除 .git/node_modules 等）
+  --pool darwin-arm64 \                  # 编译产物只在同系统同架构通用；这里只发给对应池
+  --items c_files.txt \                  # 每个 .c 生成一个任务
+  --artifact 'src/*.o' \                 # 任务结束后回收到这些文件
+  --collect ./lib \                      # 把所有节点回收的 .o 解压合并到本地 ./lib
+  --label compile \
+  -- 'cc -O2 -c {item} -o {item}.o'
+# → 渲染出的每条子任务命令形如：cc -O2 -c src/f00.c -o src/f00.c.o
+
+# 链接在本机做（或再提交一个单任务）
+cc lib/src/*.o -o app && ./app
+```
+
+实测（本机 3 个模拟节点、7 槽）：25 个编译单元 → 墙钟 22.7s，累计耗时 142s，**平均并行度 6.3×**，25 个 `.o` 全部回收，链接运行通过。
+
+要点：
+- `--sync` 只在内容变化时产生新 bundle（内容 sha256 前 12 位做 ID），节点按 ID 缓存，不会重复下载；每个任务执行时把 bundle **复制到独立工作目录** `runs/<taskID>`，并发任务互不污染，结束即删
+- 代码包上限 512MB；打包排除 `.git .hg .svn .idea .vscode .cshare node_modules .venv venv __pycache__ .DS_Store`
+- 无 `--sync` 时任务在节点空目录里执行（只适合 `uname`、`go version` 这类不依赖源码的命令）
+- `--dir sub` 指定任务在代码包内的子目录执行
+- `--collect` 解压合并所有命中产物到本地目录（保留相对路径）
+
+### 4) 按语言/场景的组合
+
+```bash
+# Go：包级测试分片（三台机器 --pool any 一起跑，节点需各自装好 Go 与依赖缓存）
+go list ./... > pkgs.txt
+cshare run --sync . --pool any --items pkgs.txt --timeout 900 -- 'go test {item}'
+
+# Rust：多 crate / 多个二进制，同样按成员切
+cshare run --sync . --pool any --items crates.txt -- 'cargo build -p {item} --release'
+
+# Java：多模块
+cshare run --sync . --pool any --items modules.txt -- 'mvn -q -pl {item} -am package -DskipTests'
+
+# 前端 / 任意脚本：按文件或用例切
+cshare run --sync . --pool any --items cases.txt --artifact 'out/*.json' --collect ./out -- './run_case.sh {item}'
+
+# C/C++ 多机同池（同系统同架构的多台机器时）：完全一样的 --items 用法，自动分散到各节点
+```
+
+> `make -j` 是单机内并行，不会跨机器；跨机器要按编译单元切（上面方式）。单机池时用 `--sync . -- make -jN` 也能直接吃满该节点。
+
+### 5) 查看 / 管理
+
+```bash
+cshare status                 # 总览：节点表 + 最近批次
+cshare status --watch         # 每 2 秒刷新
+cshare status --json          # 原始 JSON（脚本用）
+cshare nodes                  # 只看节点
+cshare jobs -n 20             # 批次列表
+cshare cancel <job-id>        # 取消该批次里还在排队的子任务（运行中的会跑完）
+```
+
+### 6) Web 看板
+
+![看板预览](docs/dashboard.png)
+
+`http://<master-ip>:7979/` —— 概览卡（在线节点/核数槽位/运行/排队/完成/失败）、节点卡片（槽位方块、CPU%、内存、负载、心跳）、任务批次进度条、最近任务表；点任意任务行右侧滑出详情：完整命令、状态、退出码、stdout/stderr、产物下载。
+看板数据接口带 `?token=`（启动 master 时打印的地址已带）。若未带 token 会提示输入，浏览器会记住。
+
+### 7) 任务状态与退出码
+
+状态：`pending` 排队 → `running` → `done` / `failed` / `timeout` / `canceled` / `lost`。
+`cshare run` 等任务结束：全部成功退出码 0；有失败/超时退出码 1（并打印失败任务的 stderr 末尾 12 行）。
+`--wait=false` 立即返回批次 ID，之后用 `cshare status` 或看板跟踪。
+
+## 防火墙 / 网络
+
+- 只需在 **master 所在机器** 放行入站 **TCP 7979**（`--listen` 可改端口：`--listen :8888`）
+  - macOS：系统设置 → 网络 → 防火墙 → 允许 `cshare-*` 接受传入连接（或关闭防火墙）
+  - Windows 台式机若作为 master（不推荐，作 agent 不需要入站）：
+    `netsh advfirewall firewall add rule name="cshare" dir=in action=allow protocol=TCP localport=7979`
+- agent 只发出站请求，无需入站规则
+- 三台须在同一局域网/路由器下（公司网络若开了 AP 隔离/客户端隔离，机器间访问不到 → 换家用路由器或开热点）
+- 验证连通性：在 Windows 上 `curl http://192.168.1.20:7979/api/health` 应返回 `{"ok":true,...}`
+- 安全：无 TLS，仅适用于可信局域网；**务必设置 `--token`**（否则同网任何设备都能提交任务）；不要直接暴露公网；跨网用 Tailscale/ZeroTier 等虚拟组网（相当于同局域网，直接填虚拟 IP 即可）
+
+## 常驻运行（可选）
+
+**macOS（Mac mini）launchd** —— 保存为 `~/Library/LaunchAgents/com.cshare.master.plist`：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.cshare.master</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/cshare-darwin-arm64</string>
+    <string>master</string><string>--token</string><string>mysecret</string>
+    <string>--name</string><string>mac-mini</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/cshare-master.log</string>
+  <key>StandardErrorPath</key><string>/tmp/cshare-master.err</string>
+</dict>
+</plist>
+```
+
+```bash
+mkdir -p /usr/local/bin && cp dist/cshare-darwin-arm64 /usr/local/bin/
+launchctl load ~/Library/LaunchAgents/com.cshare.master.plist
+# 停止：launchctl unload ...
+```
+
+> launchd 启动的进程没有终端的 PATH；任务命令若依赖 Homebrew 等路径，在命令里写 `export PATH=/opt/homebrew/bin:$PATH; ...` 或用绝对路径。
+
+**Windows 台式机（agent 开机自启）** —— 管理员 cmd：
+
+```bat
+schtasks /Create /F /TN "cshare-agent" /SC ONSTART /RU SYSTEM ^
+  /TR "\"C:\cshare\cshare-windows-amd64.exe\" agent --master http://192.168.1.20:7979 --token mysecret --name win-pc --quiet"
+```
+
+**本机**：直接 `nohup ./cshare-darwin-amd64 agent --master ... --token ... --name my-mac --quiet >/tmp/cshare-agent.log 2>&1 &`，或仿照上面的 launchd plist。
+
+## 限制与注意事项
+
+- 单任务 stdout / stderr 各截断 1MB（超出有提示）；任务产物 zip ≤ 64MB；单个代码包 ≤ 512MB；单文件产物 ≤ 32MB
+- `--artifact` 只支持 `* ? []` 通配（不支持 `{a,b}`）；只能相对工作目录，不能写绝对路径
+- Windows 上命令用 `cmd /C` 语法；`{item}` 占位符不要手动加引号（工具按当前提交机 OS 自动转义；从 mac 给 Windows 池提交含空格/特殊字符的 items 时，请改在 Windows 上用 exe 提交）
+- 取消（`cancel`）只取消排队中的子任务；已开始运行的任务没有强制 kill（会正常跑完，超时由 `--timeout` 兜底）
+- 节点失联判定 60s：运行中任务重排一次（要求任务可重复执行），第二次失联标 `lost`
+- master 状态全在内存，重启后任务/节点历史清空（bundle 与产物缓存文件保留）；节点会每 3s 自动重连重新注册
+- 未知 agent 依赖的隔离：任务以 agent 的 OS 用户权限运行，没有沙箱，只能把集群给可信的人/机器用
+- 不做的：跨架构二进制兼容（见开头「节点池」）、对 `make/ninja/cargo` 的源码级分布式改造（按单元切分由 `--items` 完成）、任务间依赖 DAG
+
+## 故障排查
+
+| 现象 | 处理 |
+|---|---|
+| `连接 master 失败` / 节点一直不在线 | 同网段？master 机器防火墙放行 7979？`curl http://<master-ip>:7979/api/health` 有响应吗？`--master` 是否漏了 `http://` |
+| `HTTP 401` | `--token` 与 master 不一致（或环境变量 `CSHARE_TOKEN`） |
+| 任务一直排队 / 提示「没有在线节点匹配池」 | `cshare nodes` 看在线节点的池名；`--pool arm64` 只匹配 arm64 架构，`--pool darwin-arm64` 只匹配精确池 |
+| 任务失败 `working directory not found` | `--dir` 写错，或忘了 `--sync`（没有代码包时只有空目录） |
+| Windows 任务换行/中文乱码 | cmd 默认 GBK；需要 UTF-8 输出时命令里先 `chcp 65001>nul & ...` |
+| 任务失败要复现 | `cshare run` 失败时会打印 stderr 末尾；或看板点该任务看完整 stdout/stderr，或 `curl -H 'X-CShare-Token: ...' http://<master>:7979/api/task/<task-id>` |
+| 磁盘占用变大 | `~/.cshare/master/bundles`（按内容缓存）可整体删除；`~/.cshare/agent/bundles` 每节点保留最近 8 个；`runs/` 任务结束即删 |
+
+## 目录结构 / 开发
+
+```
+cshare/
+├── main.go                     CLI 入口（master / agent / run / status / nodes / jobs / cancel）
+├── internal/
+│   ├── proto/proto.go          线上数据结构（Node/Task/Job/State…）
+│   ├── master/                 调度器 + HTTP API + 看板（store.go / server.go / web/dashboard.html）
+│   ├── agent/                  工作节点（注册/心跳/拉任务/执行/打包产物；bundle.go 解压缓存、proc_*.go 杀进程树）
+│   └── cli/                    客户端命令实现（run.go / status.go / client.go）
+├── build.sh                    交叉编译四个平台到 dist/
+├── dist/                       已构建好的二进制
+└── README.md
+```
+
+```bash
+# 重新构建（需要 Go 1.22+；本机工具链在 ~/.workbuddy/toolchains/go/bin）
+export PATH=$HOME/.workbuddy/toolchains/go/bin:$PATH
+./build.sh
+# 本地联调：起 master（自带 worker）+ 两个模拟节点，然后 run 任务、打开看板
+./bin/cshare master --listen :7979 --token test123 &
+./bin/cshare agent --master http://127.0.0.1:7979 --token test123 --name node-b --slots 2 &
+./bin/cshare run --token test123 -- 'uname -a'
+```

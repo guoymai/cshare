@@ -1,0 +1,192 @@
+// Package proto defines the wire types shared by master, agent and CLI.
+package proto
+
+import "time"
+
+const Version = "0.1.0"
+
+// Task status values.
+const (
+	StatusPending  = "pending"
+	StatusRunning  = "running"
+	StatusDone     = "done"
+	StatusFailed   = "failed"
+	StatusTimeout  = "timeout"
+	StatusCanceled = "canceled"
+	StatusLost     = "lost"
+)
+
+// NowMS returns current unix time in milliseconds.
+func NowMS() int64 { return time.Now().UnixMilli() }
+
+// IsTerminal reports whether a task status is final.
+func IsTerminal(status string) bool {
+	switch status {
+	case StatusDone, StatusFailed, StatusTimeout, StatusCanceled, StatusLost:
+		return true
+	}
+	return false
+}
+
+// Node describes one agent machine.
+type Node struct {
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	OS        string  `json:"os"`   // runtime.GOOS: darwin / windows / linux
+	Arch      string  `json:"arch"` // runtime.GOARCH: amd64 / arm64
+	Pool      string  `json:"pool"` // default "<os>-<arch>"
+	Hostname  string  `json:"hostname"`
+	Cores     int     `json:"cores"`
+	Slots     int     `json:"slots"`
+	Running   int     `json:"running"`
+	CPUUsage  float64 `json:"cpu_usage"` // 0..100, whole machine
+	Load1     float64 `json:"load1"`     // load average (unix only)
+	MemTotal  uint64  `json:"mem_total"`
+	MemUsed   uint64  `json:"mem_used"`
+	WorkDir   string  `json:"workdir"`
+	Version   string  `json:"version"`
+	FirstSeen int64   `json:"first_seen"`
+	LastSeen  int64   `json:"last_seen"`
+}
+
+// Heartbeat is posted by agents every few seconds.
+type Heartbeat struct {
+	ID       string  `json:"id"`
+	Running  int     `json:"running"`
+	Slots    int     `json:"slots"`
+	CPUUsage float64 `json:"cpu_usage"`
+	Load1    float64 `json:"load1"`
+	MemTotal uint64  `json:"mem_total"`
+	MemUsed  uint64  `json:"mem_used"`
+}
+
+// TaskSpec is the user-facing task definition sent to the master.
+type TaskSpec struct {
+	Pool       string            `json:"pool,omitempty"` // "", "any", arch (arm64/amd64), os, or os-arch
+	Cmd        string            `json:"cmd"`            // shell command line
+	Dir        string            `json:"dir,omitempty"`  // working dir relative to bundle root (or scratch)
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"` // 0 = default (600s)
+	BundleID   string            `json:"bundle_id,omitempty"`
+	Artifacts  []string          `json:"artifacts,omitempty"` // globs relative to work dir, collected back to master
+	Label      string            `json:"label,omitempty"`
+}
+
+// Task is a scheduled task tracked by the master.
+type Task struct {
+	ID      string `json:"id"`
+	JobID   string `json:"job_id"`
+	JobName string `json:"job_name,omitempty"`
+	Index   int    `json:"index"`
+	Seq     int64  `json:"-"` // global creation order, used for scheduling order
+	TaskSpec
+	Status        string   `json:"status"`
+	NodeID        string   `json:"node_id,omitempty"`
+	NodeName      string   `json:"node_name,omitempty"`
+	Attempts      int      `json:"attempts,omitempty"`
+	CreatedAt     int64    `json:"created_at"`
+	StartedAt     int64    `json:"started_at,omitempty"`
+	FinishedAt    int64    `json:"finished_at,omitempty"`
+	ExitCode      int      `json:"exit_code"`
+	Stdout        string   `json:"stdout,omitempty"`
+	Stderr        string   `json:"stderr,omitempty"`
+	Error         string   `json:"error,omitempty"`
+	DurationMS    int64    `json:"duration_ms,omitempty"`
+	Artifact      []string `json:"artifact_files,omitempty"`
+	ArtifactBytes int64    `json:"artifact_bytes,omitempty"`
+	StdoutTail    string   `json:"stdout_tail,omitempty"`
+	StderrTail    string   `json:"stderr_tail,omitempty"`
+}
+
+// TaskResult is posted by an agent when a task finishes.
+type TaskResult struct {
+	NodeID        string   `json:"node_id"`
+	Status        string   `json:"status"` // done | failed | timeout
+	ExitCode      int      `json:"exit_code"`
+	Stdout        string   `json:"stdout"`
+	Stderr        string   `json:"stderr"`
+	Error         string   `json:"error,omitempty"`
+	DurationMS    int64    `json:"duration_ms"`
+	Artifact      []string `json:"artifact_files,omitempty"`
+	ArtifactBytes int64    `json:"artifact_bytes,omitempty"`
+}
+
+// Job is a batch of tasks submitted together.
+type Job struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	CreatedAt  int64  `json:"created_at"`
+	FinishedAt int64  `json:"finished_at,omitempty"`
+	Status     string `json:"status"` // running | done | failed | canceled
+	Total      int    `json:"total"`
+	Pending    int    `json:"pending"`
+	Running    int    `json:"running"`
+	Done       int    `json:"done"`
+	Failed     int    `json:"failed"`
+
+	TaskIDs []string `json:"-"`
+}
+
+// CreateJobReq is the body of POST /api/jobs.
+type CreateJobReq struct {
+	Name  string     `json:"name"`
+	Tasks []TaskSpec `json:"tasks"`
+}
+
+// CreateJobResp is returned by POST /api/jobs.
+type CreateJobResp struct {
+	JobID   string   `json:"job_id"`
+	TaskIDs []string `json:"task_ids"`
+}
+
+// JobView is returned by GET /api/jobs/{id}.
+type JobView struct {
+	Job   Job    `json:"job"`
+	Tasks []Task `json:"tasks"`
+}
+
+// Stats summarizes the cluster.
+type Stats struct {
+	Nodes       int `json:"nodes"`
+	OnlineNodes int `json:"online_nodes"`
+	TotalCores  int `json:"total_cores"`
+	TotalSlots  int `json:"total_slots"`
+	Running     int `json:"running"`
+	Pending     int `json:"pending"`
+	Done        int `json:"done"`
+	Failed      int `json:"failed"`
+	Jobs        int `json:"jobs"`
+	ActiveJobs  int `json:"active_jobs"`
+}
+
+// StateView is the payload of GET /api/state (used by the dashboard).
+type StateView struct {
+	Now     int64   `json:"now"`
+	Version string  `json:"version"`
+	Nodes   []Node  `json:"nodes"`
+	Jobs    []Job   `json:"jobs"`
+	Tasks   []Task  `json:"tasks"`
+	Stats   Stats   `json:"stats"`
+}
+
+// BundleResp is returned by POST /api/bundles.
+type BundleResp struct {
+	ID   string `json:"id"`
+	Size int64  `json:"size"`
+}
+
+// HealthResp is returned by GET /api/health.
+type HealthResp struct {
+	OK      bool   `json:"ok"`
+	Version string `json:"version"`
+}
+
+// PullReq is the body of POST /api/agent/pull.
+type PullReq struct {
+	NodeID string `json:"node_id"`
+}
+
+// PullResp wraps a pulled task.
+type PullResp struct {
+	Task *Task `json:"task"`
+}

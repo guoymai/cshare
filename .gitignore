@@ -1,0 +1,7 @@
+# local build output
+/bin/
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db

@@ -1,0 +1,180 @@
+// Package cli implements the user-facing commands (run, status, jobs, ...).
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+type client struct {
+	base  string
+	token string
+	hc    *http.Client
+}
+
+func newClient(master, token string) *client {
+	master = strings.TrimRight(strings.TrimSpace(master), "/")
+	if master == "" {
+		master = "http://127.0.0.1:7979"
+	}
+	if !strings.HasPrefix(master, "http://") && !strings.HasPrefix(master, "https://") {
+		master = "http://" + master
+	}
+	tr := &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: 60 * time.Second}
+	return &client{base: master, token: strings.TrimSpace(token), hc: &http.Client{Transport: tr}}
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// masterAndToken resolves --master/--token flags with env fallbacks.
+func masterAndToken(flagMaster, flagToken string) (string, string) {
+	m := flagMaster
+	if m == "" {
+		m = envOr("CSHARE_MASTER", "http://127.0.0.1:7979")
+	}
+	t := flagToken
+	if t == "" {
+		t = envOr("CSHARE_TOKEN", "")
+	}
+	return m, t
+}
+
+func (c *client) newReq(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("X-CShare-Token", c.token)
+	}
+	return req, nil
+}
+
+type httpError struct {
+	Code int
+	Msg  string
+}
+
+func (e *httpError) Error() string {
+	switch e.Code {
+	case http.StatusUnauthorized:
+		return "master 拒绝访问（401）：token 不对，请检查 --token 或环境变量 CSHARE_TOKEN"
+	case http.StatusNotFound:
+		return "master 返回 404：" + e.Msg
+	default:
+		return fmt.Sprintf("master 返回 HTTP %d：%s", e.Code, e.Msg)
+	}
+}
+
+func (c *client) doJSON(ctx context.Context, method, path string, in any, out any, timeout time.Duration) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	ctx2, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := c.newReq(ctx2, method, path, body)
+	if err != nil {
+		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("连接 master (%s) 失败: %w", c.base, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode/100 != 2 {
+		return &httpError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(data))}
+	}
+	if out != nil && len(data) > 0 {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}
+
+func (c *client) getBytes(ctx context.Context, path string, timeout time.Duration) ([]byte, error) {
+	ctx2, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := c.newReq(ctx2, "GET", path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("连接 master 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, &httpError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(data))}
+	}
+	return data, nil
+}
+
+func (c *client) postBytes(ctx context.Context, path string, data []byte, contentType string, timeout time.Duration) ([]byte, error) {
+	ctx2, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := c.newReq(ctx2, "POST", path, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("连接 master (%s) 失败: %w", c.base, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, &httpError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(out))}
+	}
+	return out, nil
+}
+
+// colors (only emitted when stdout is a terminal)
+var useColor = func() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}()
+
+func color(code, s string) string {
+	if !useColor {
+		return s
+	}
+	return "\x1b[" + code + "m" + s + "\x1b[0m"
+}
+
+func green(s string) string  { return color("32", s) }
+func red(s string) string    { return color("31", s) }
+func yellow(s string) string { return color("33", s) }
+func cyan(s string) string   { return color("36", s) }
+func dim(s string) string    { return color("2", s) }
+func bold(s string) string   { return color("1", s) }

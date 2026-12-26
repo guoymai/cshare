@@ -559,6 +559,12 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Status != proto.StatusDone {
+		if t, ok := s.store.GetTask(id); ok && t.Status == proto.StatusPending {
+			// Re-queued for an automatic retry: not finished yet; the store
+			// already logged the retry decision.
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
 		node := res.NodeID
 		if t, ok := s.store.GetTask(id); ok && t.NodeName != "" {
 			node = t.NodeName

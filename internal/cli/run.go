@@ -58,6 +58,7 @@ func CmdRun(ctx context.Context, args []string) error {
 	syncDir := fs.String("sync", "", "把该目录打成代码包上传，节点从零开始构建")
 	dir := fs.String("dir", "", "任务工作目录（相对代码包根目录）")
 	timeout := fs.Int("timeout", 600, "单任务超时（秒）")
+	retries := fs.Int("retry", 0, "任务失败（非 0 退出或超时）时自动重试次数；每次重试重新排队并优先分配给其他节点")
 	collect := fs.String("collect", "", "把任务产物（--artifact 匹配的文件）解压到该本地目录")
 	itemsFile := fs.String("items", "", "按行读取任务项，每行一个子任务；命令中 {item} 或 {} 会被替换")
 	label := fs.String("label", "", "任务显示名（单任务时）")
@@ -83,6 +84,12 @@ func CmdRun(ctx context.Context, args []string) error {
 	envMap, envPkgs, err := splitEnvFlags(envs)
 	if err != nil {
 		return err
+	}
+	if *retries < 0 {
+		return errors.New("--retry 不能为负数")
+	}
+	if *retries > 20 {
+		*retries = 20
 	}
 	m, t := masterAndToken(*master, *token)
 	c := newClient(m, t)
@@ -152,7 +159,7 @@ func CmdRun(ctx context.Context, args []string) error {
 	if single {
 		specs = append(specs, proto.TaskSpec{
 			Pool: *pool, Cmd: cmdStr, Dir: *dir, TimeoutSec: *timeout, Env: envMap, Pkgs: envPkgs,
-			BundleID: bundleID, Artifacts: artList, Label: *label,
+			BundleID: bundleID, Artifacts: artList, Label: *label, Retries: *retries,
 		})
 	} else {
 		for _, it := range items {
@@ -166,7 +173,7 @@ func CmdRun(ctx context.Context, args []string) error {
 			lbl = truncate(lbl, 80)
 			specs = append(specs, proto.TaskSpec{
 				Pool: *pool, Cmd: line, Dir: *dir, TimeoutSec: *timeout, Env: envMap, Pkgs: envPkgs,
-				BundleID: bundleID, Artifacts: artList, Label: lbl,
+				BundleID: bundleID, Artifacts: artList, Label: lbl, Retries: *retries,
 			})
 		}
 	}
@@ -185,7 +192,11 @@ func CmdRun(ctx context.Context, args []string) error {
 	if len(envPkgs) > 0 {
 		envNote = " · 环境 " + strings.Join(envPkgs, ", ")
 	}
-	fmt.Printf("%s 已提交 %s「%s」 · %d 个子任务 · 池 %s%s\n", cyan("●"), bold(resp.JobID), shownName, len(resp.TaskIDs), *pool, envNote)
+	retryNote := ""
+	if *retries > 0 {
+		retryNote = fmt.Sprintf(" · 失败自动重试 %d 次", *retries)
+	}
+	fmt.Printf("%s 已提交 %s「%s」 · %d 个子任务 · 池 %s%s%s\n", cyan("●"), bold(resp.JobID), shownName, len(resp.TaskIDs), *pool, envNote, retryNote)
 
 	if !*wait {
 		fmt.Println("已提交但不等待。查看: cshare status / cshare jobs ；取消: cshare cancel " + resp.JobID)
@@ -305,6 +316,7 @@ func printRunUsage() {
   --env node@22       便携环境包（节点自动下载缓存，无需预装）：node / python@3.12 / zig
                       例: --env node@22 --env python@3.12 -- "node -v && python3 -V"
   --timeout SEC       单任务超时（默认 600）
+  --retry N           任务失败（非 0 退出或超时）时自动重试 N 次；每次重试重新排队并优先分配给其他节点
   --name NAME         批次显示名
   --label LABEL       任务显示名
   --wait=false        只提交不等待

@@ -50,6 +50,8 @@ func main() {
 		err = cli.CmdJobs(ctx, os.Args[2:])
 	case "cancel":
 		err = cli.CmdCancel(ctx, os.Args[2:])
+	case "retry":
+		err = cli.CmdRetry(ctx, os.Args[2:])
 	case "upgrade":
 		err = cli.CmdUpgrade(ctx, os.Args[2:])
 	case "version", "-v", "--version":
@@ -203,6 +205,7 @@ func usage() {
   cshare nodes                         只列节点
   cshare jobs   [-n 20]                列出任务批次
   cshare cancel <job-id>               取消批次里还在排队的子任务
+  cshare retry  <job-id> [--retry N]   重新提交某批次里失败/超时的子任务
   cshare upgrade [--from-dir dist]     发布新版本包并让各平台节点自升级（重启后自动清理旧备份）
   cshare upgrade --check               查看各节点版本与升级状态
   cshare version

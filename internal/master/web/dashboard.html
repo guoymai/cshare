@@ -958,7 +958,7 @@
         const label = t.label || t.cmd || '';
         return (
           '<tr data-id="' + esc(t.id) + '">' +
-            '<td>' + statusEl(t.status) + '</td>' +
+            '<td>' + (t.status === 'pending' && (t.attempts || 0) > 0 ? '<span class="status s-pending" title="上次尝试失败，已重新排队并优先分配给其他节点">重试中</span>' : statusEl(t.status)) + '</td>' +
             '<td class="cmd" title="' + esc(t.cmd) + '">' + esc(label) + '</td>' +
             '<td class="mono dim">' + esc(t.pool || 'any') + '</td>' +
             '<td>' + esc(t.node_name || '—') + '</td>' +

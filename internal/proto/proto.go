@@ -6,7 +6,7 @@ import "time"
 // Version is the cshare build version. These are vars (not consts) so release
 // builds can stamp them via -ldflags "-X cshare/internal/proto.Version=...".
 var (
-	Version   = "0.8.0"
+	Version   = "0.8.2"
 	Commit    = ""
 	BuildTime = ""
 )
@@ -128,6 +128,7 @@ type TaskSpec struct {
 	BundleID   string            `json:"bundle_id,omitempty"`
 	Artifacts  []string          `json:"artifacts,omitempty"` // globs relative to work dir, collected back to master
 	Label      string            `json:"label,omitempty"`
+	Retries    int               `json:"retries,omitempty"` // auto retries on failure (failed/timeout); each retry is re-queued and prefers another node
 }
 
 // Task is a scheduled task tracked by the master.
@@ -155,6 +156,8 @@ type Task struct {
 	ArtifactBytes int64    `json:"artifact_bytes,omitempty"`
 	StdoutTail    string   `json:"stdout_tail,omitempty"`
 	StderrTail    string   `json:"stderr_tail,omitempty"`
+
+	FailedNodes []string `json:"-"` // nodes this task already failed on; retries prefer a different node
 }
 
 // TaskResult is posted by an agent when a task finishes.

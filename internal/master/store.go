@@ -30,6 +30,7 @@ const (
 	maxJobsInState        = 60
 	maxTasksInState       = 150
 	maxTaskAttempts       = 2
+	maxTaskRetries        = 20
 	tailBytes             = 1200
 )
 
@@ -368,6 +369,12 @@ func (s *Store) CreateJob(name, submittedBy string, specs []proto.TaskSpec) (str
 			sp.TimeoutSec = DefaultTaskTimeoutSec
 		}
 		sp.Cmd = strings.TrimSpace(sp.Cmd)
+		if sp.Retries < 0 {
+			sp.Retries = 0
+		}
+		if sp.Retries > maxTaskRetries {
+			sp.Retries = maxTaskRetries
+		}
 		s.seq++
 		t := &proto.Task{
 			ID:          randID("t-", 5),
@@ -398,6 +405,34 @@ func taskLess(a, b *proto.Task) bool {
 	return a.Seq < b.Seq
 }
 
+// failedOnNode reports whether this task was already tried on nodeID.
+func failedOnNode(t *proto.Task, nodeID string) bool {
+	for _, id := range t.FailedNodes {
+		if id == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// otherReadyNodeLocked reports whether another online node matching pool has
+// a free slot right now (so a retry can avoid the node that just failed).
+func (s *Store) otherReadyNodeLocked(exclude, pool string, runningByNode map[string]int) bool {
+	now := proto.NowMS()
+	for id, n := range s.nodes {
+		if id == exclude || now-n.LastSeen > NodeOnlineWindowMS {
+			continue
+		}
+		if !poolMatch(pool, n) {
+			continue
+		}
+		if runningByNode[id] < s.effectiveSlotsLocked(n) {
+			return true
+		}
+	}
+	return false
+}
+
 // Pull hands the next matching pending task to a node, or returns nil.
 func (s *Store) Pull(nodeID string) *proto.Task {
 	s.mu.Lock()
@@ -410,13 +445,21 @@ func (s *Store) Pull(nodeID string) *proto.Task {
 	if now-n.LastSeen > NodeDeadWindowMS {
 		return nil
 	}
-	running := 0
+	runningByNode := map[string]int{}
+	for _, t := range s.tasks {
+		if t.Status == proto.StatusRunning {
+			runningByNode[t.NodeID]++
+		}
+	}
+	running := runningByNode[nodeID]
 	var best *proto.Task
 	for _, t := range s.tasks {
-		if t.Status == proto.StatusRunning && t.NodeID == nodeID {
-			running++
-		}
 		if t.Status != proto.StatusPending || !poolMatch(t.Pool, n) {
+			continue
+		}
+		// A task that already failed on this node is offered to another ready
+		// node first; this node takes it again only when nobody else can.
+		if failedOnNode(t, nodeID) && s.otherReadyNodeLocked(nodeID, t.Pool, runningByNode) {
 			continue
 		}
 		if best == nil || taskLess(t, best) {
@@ -460,6 +503,37 @@ func (s *Store) CompleteTask(id string, res proto.TaskResult) error {
 		res.Status = proto.StatusFailed
 	}
 	now := proto.NowMS()
+	// Automatic retry: failed/timeout tasks with retries left go back to the
+	// queue instead of becoming terminal. The node that failed is remembered
+	// so the scheduler prefers handing the retry to a different node.
+	if (res.Status == proto.StatusFailed || res.Status == proto.StatusTimeout) && t.Attempts <= t.Retries {
+		nodeName := t.NodeName
+		if nodeName == "" {
+			nodeName = t.NodeID
+		}
+		if !failedOnNode(t, t.NodeID) {
+			t.FailedNodes = append(t.FailedNodes, t.NodeID)
+		}
+		t.Status = proto.StatusPending
+		t.NodeID, t.NodeName = "", ""
+		t.StartedAt, t.FinishedAt = 0, 0
+		t.ExitCode = res.ExitCode
+		t.Error = res.Error
+		t.Stdout, t.Stderr = res.Stdout, res.Stderr
+		t.DurationMS = res.DurationMS
+		t.Artifact, t.ArtifactBytes = nil, 0
+		s.recountLocked(s.jobs[t.JobID])
+		s.broadcastLocked()
+		if s.logf != nil {
+			msg := fmt.Sprintf("任务重试: %s 第 %d/%d 次尝试在节点 %s 失败（%s）→ 重新入队，优先分配给其他节点",
+				id, t.Attempts, t.Retries+1, nodeName, res.Status)
+			if res.Error != "" {
+				msg += " — " + tailStr(res.Error, 160)
+			}
+			s.logf("%s", msg)
+		}
+		return nil
+	}
 	t.Status = res.Status
 	t.ExitCode = res.ExitCode
 	t.Stdout = res.Stdout
@@ -613,8 +687,16 @@ func (s *Store) Reap() {
 		if n != nil && now-n.LastSeen <= NodeDeadWindowMS {
 			continue
 		}
-		// Node is gone. Re-queue once, then give up.
-		if t.Attempts < maxTaskAttempts {
+		// Node is gone. Re-queue while attempts remain (at least one retry,
+		// plus any user-requested --retry budget), then give up.
+		maxAttempts := 1 + t.Retries
+		if maxAttempts < maxTaskAttempts {
+			maxAttempts = maxTaskAttempts
+		}
+		if t.Attempts < maxAttempts {
+			if t.NodeID != "" && !failedOnNode(t, t.NodeID) {
+				t.FailedNodes = append(t.FailedNodes, t.NodeID)
+			}
 			t.Status = proto.StatusPending
 			t.NodeID, t.NodeName = "", ""
 			t.StartedAt = 0

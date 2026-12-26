@@ -213,9 +213,10 @@ cshare run -- 'uname -a'                             # 单任务，打印完整 
 cshare run --pool any -- 'go version'                # 任意节点
 cshare run --pool darwin-arm64 -- 'make -j8'         # 只发给 Mac mini
 cshare run --timeout 30 -- 'sleep 100'               # 超时被杀，状态 timeout
+cshare run --retry 2 -- 'flaky-test'                 # 失败/超时自动重试 2 次（每次重新排队，优先换个节点）
 ```
 
-常用参数：`--master` `--token` `--pool` `--sync DIR` `--dir SUB` `--items FILE` `--artifact GLOB`（可重复）`--collect DIR` `--env K=V`（环境变量）或 `--env node@22`（便携环境包，可重复）`--timeout 秒` `--name 批次名` `--label 任务名` `--wait=false` `--quiet`。
+常用参数：`--master` `--token` `--pool` `--sync DIR` `--dir SUB` `--items FILE` `--artifact GLOB`（可重复）`--collect DIR` `--env K=V`（环境变量）或 `--env node@22`（便携环境包，可重复）`--timeout 秒` `--retry N` `--name 批次名` `--label 任务名` `--wait=false` `--quiet`。
 环境变量 `CSHARE_MASTER` / `CSHARE_TOKEN` 可省掉每次都传 `--master/--token`。
 
 ### 2) 切片并行：`--items`
@@ -289,7 +290,17 @@ cshare status --json          # 原始 JSON（脚本用）
 cshare nodes                  # 只看节点
 cshare jobs -n 20             # 批次列表
 cshare cancel <job-id>        # 取消该批次里还在排队的子任务（运行中的会跑完）
+cshare retry <job-id>         # 只把该批次里失败/超时/失联的子任务按原样重新提交为一个新批次
+cshare retry <job-id> --retry 2   # 重试时覆盖这些任务的自动重试次数
 ```
+
+### 5.1) 失败处理与自动重试（重新分配）
+
+- **自动重试 `--retry N`**：任务非 0 退出或超时（`failed` / `timeout`）时，如果还有重试次数，master 不把它记为终态，而是重新放回 `pending` 队列等待重新分配；每次重试优先交给**另一个在线且有空槽的匹配节点**（记录失败过的节点 `FailedNodes`，该节点在别的节点可用时不会再次抢到这个任务；如果当前没有其他可用节点，就由原节点重试，单节点集群同样可用）。总尝试次数 = `1 + N`（N 上限 20）。
+- 日志会记录 `任务重试: t-xxx 第 1/3 次尝试在节点 node-a 失败（failed）→ 重新入队，优先分配给其他节点`，成功后不再输出重试提示；全部重试用尽后按最后一次结果记为 `failed` / `timeout`（保留最后一次的 exit code、stdout/stderr 尾巴与错误原因）。看板里处于重试排队的任务状态显示为「重试中」，详情里有「尝试 N 次」。
+- 重试会清空上一次尝试的输出与产物（下次 `Pull` 时重置），避免混在一起；成功后的产物照常回收。
+- **节点失联**：默认仍会重新入队一次（第二次失联标 `lost`）；设了 `--retry N` 时总尝试次数放宽到 `1 + N`。
+- **`cshare retry <job-id>`**：按原 TaskSpec（命令、池、代码包、环境、产物规则、超时、重试次数）把该批次中 `failed` / `timeout` / `lost` 的子任务重新提交为一个新批次（名称默认「重试 <原批次名>」，可用 `--name` 指定；`--retry N` 可覆盖重试次数；`--wait=false` 只提交不等待）。没有失败任务时会提示无需重试。已完成或已取消的子任务不会被重复提交。
 
 ### 6) Web 看板
 
@@ -304,7 +315,7 @@ cshare cancel <job-id>        # 取消该批次里还在排队的子任务（运
 
 ### 7) 任务状态与退出码
 
-状态：`pending` 排队 → `running` → `done` / `failed` / `timeout` / `canceled` / `lost`。
+状态：`pending` 排队 → `running` → `done` / `failed` / `timeout` / `canceled` / `lost`。带 `--retry` 时失败/超时的任务会先回到 `pending` 重新排队（优先换节点），尝试次数用尽后才进入 `failed` / `timeout`。
 `cshare run` 等任务结束：全部成功退出码 0；有失败/超时退出码 1（并打印失败任务的 stderr 末尾 12 行）。
 `--wait=false` 立即返回批次 ID，之后用 `cshare status` 或看板跟踪。
 
@@ -366,7 +377,7 @@ schtasks /Create /F /TN "cshare-agent" /SC ONSTART /RU SYSTEM ^
 - `--artifact` 只支持 `* ? []` 通配（不支持 `{a,b}`）；只能相对工作目录，不能写绝对路径
 - Windows 上命令用 `cmd /C` 语法；`{item}` 占位符不要手动加引号（工具按当前提交机 OS 自动转义；从 mac 给 Windows 池提交含空格/特殊字符的 items 时，请改在 Windows 上用 exe 提交）
 - 取消（`cancel`）只取消排队中的子任务；已开始运行的任务没有强制 kill（会正常跑完，超时由 `--timeout` 兜底）
-- 节点失联判定 60s：运行中任务重排一次（要求任务可重复执行），第二次失联标 `lost`
+- 自动重试（`--retry`）要求任务可重复执行（重新排队会清空上次输出/产物并重跑整个命令；注意重试等待期间原任务已失败，前一次尝试可能已产生部分副作用）；节点失联判定 60s：默认运行中任务重排一次，第二次失联标 `lost`；带 `--retry N` 时总尝试次数为 `1 + N`
 - master 状态全在内存，重启或 leader 故障重选后任务/节点历史清空（bundle 与产物缓存文件保留）；节点会每 3s 自动重连重新注册
 - 未知 agent 依赖的隔离：任务以 agent 的 OS 用户权限运行，没有沙箱，只能把集群给可信的人/机器用
 - 不做的：跨架构二进制兼容（见开头「节点池」）、对 `make/ninja/cargo` 的源码级分布式改造（按单元切分由 `--items` 完成）、任务间依赖 DAG
@@ -387,13 +398,13 @@ schtasks /Create /F /TN "cshare-agent" /SC ONSTART /RU SYSTEM ^
 
 ```
 cshare/
-├── main.go                     CLI 入口（master / agent / run / status / nodes / jobs / cancel）
+├── main.go                     CLI 入口（master / agent / run / status / nodes / jobs / cancel / retry / upgrade）
 ├── internal/
 │   ├── proto/proto.go          线上数据结构（Node/Task/Job/State…）
 │   ├── master/                 调度器 + HTTP API + 看板（store.go / server.go / web/dashboard.html）
 │   ├── discovery/              局域网 UDP 7978 自动发现（master 应答，agent/CLI 探测）
 │   ├── agent/                  工作节点（注册/心跳/拉任务/执行/打包产物；bundle.go 解压缓存、proc_*.go 杀进程树）
-│   └── cli/                    客户端命令实现（run.go / status.go / client.go）
+│   └── cli/                    客户端命令实现（run.go / status.go / retry.go / upgrade.go / client.go）
 ├── macapp/                     macOS 菜单栏应用（SwiftUI，构建 cshare.app / dmg）
 ├── winapp/                     Windows 管理面板（Go + walk，原生 Win32 GUI）
 │   ├── main.go / ui.go         入口与界面（概览 / 节点 / 任务 / 设置 / 日志 / 托盘）

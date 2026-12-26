@@ -318,8 +318,9 @@ func (s *Store) effectiveSlotsLocked(n *proto.Node) int {
 
 // --- tasks & jobs ---------------------------------------------------------
 
-// CreateJob enqueues a batch of tasks. Returns the job id and task ids.
-func (s *Store) CreateJob(name string, specs []proto.TaskSpec) (string, []string, error) {
+// CreateJob enqueues a batch of tasks. submittedBy marks who emitted the job
+// (user@host or requester IP). Returns the job id and task ids.
+func (s *Store) CreateJob(name, submittedBy string, specs []proto.TaskSpec) (string, []string, error) {
 	if len(specs) == 0 {
 		return "", nil, errors.New("no tasks")
 	}
@@ -328,12 +329,13 @@ func (s *Store) CreateJob(name string, specs []proto.TaskSpec) (string, []string
 	now := proto.NowMS()
 	jobID := randID("j-", 4)
 	j := &proto.Job{
-		ID:        jobID,
-		Name:      name,
-		CreatedAt: now,
-		Status:    "running",
-		Total:     len(specs),
-		Pending:   len(specs),
+		ID:          jobID,
+		Name:        name,
+		SubmittedBy: submittedBy,
+		CreatedAt:   now,
+		Status:      "running",
+		Total:       len(specs),
+		Pending:     len(specs),
 	}
 	ids := make([]string, 0, len(specs))
 	for i, sp := range specs {
@@ -345,14 +347,15 @@ func (s *Store) CreateJob(name string, specs []proto.TaskSpec) (string, []string
 		sp.Cmd = strings.TrimSpace(sp.Cmd)
 		s.seq++
 		t := &proto.Task{
-			ID:        randID("t-", 5),
-			JobID:     jobID,
-			JobName:   name,
-			Index:     i,
-			TaskSpec:  sp,
-			Status:    proto.StatusPending,
-			CreatedAt: now,
-			Seq:       s.seq,
+			ID:          randID("t-", 5),
+			JobID:       jobID,
+			JobName:     name,
+			Index:       i,
+			TaskSpec:    sp,
+			Status:      proto.StatusPending,
+			SubmittedBy: submittedBy,
+			CreatedAt:   now,
+			Seq:         s.seq,
 		}
 		s.tasks[t.ID] = t
 		j.TaskIDs = append(j.TaskIDs, t.ID)

@@ -103,7 +103,7 @@ func TestLocalResourcesUpdateLimitAndPersist(t *testing.T) {
 
 	// Register the embedded node and check the scheduler caps concurrent pulls at 2.
 	s.store.RegisterNode(proto.Node{ID: nodeID, Name: "test", OS: "darwin", Arch: "arm64", Cores: 4, Slots: 4})
-	_, _, err = s.store.CreateJob("cap", []proto.TaskSpec{{Cmd: "echo 1"}, {Cmd: "echo 2"}, {Cmd: "echo 3"}})
+	_, _, err = s.store.CreateJob("cap", "", []proto.TaskSpec{{Cmd: "echo 1"}, {Cmd: "echo 2"}, {Cmd: "echo 3"}})
 	if err != nil {
 		t.Fatal(err)
 	}

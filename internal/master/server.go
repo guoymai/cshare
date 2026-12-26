@@ -373,6 +373,19 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// submitterFromRequest derives a fallback submitter (the requester's IP) for
+// clients that do not send a user@host label.
+func submitterFromRequest(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || host == "" {
+		host = r.RemoteAddr
+	}
+	if host == "" {
+		return "unknown"
+	}
+	return host
+}
+
 // logDispatch records which node a task was handed out to.
 func (s *Server) logDispatch(t *proto.Task) {
 	label := strings.TrimSpace(t.Label)
@@ -581,12 +594,19 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 			name = name[:60] + "…"
 		}
 	}
-	jobID, taskIDs, err := s.store.CreateJob(name, req.Tasks)
+	submittedBy := strings.TrimSpace(req.SubmittedBy)
+	if len(submittedBy) > 80 {
+		submittedBy = submittedBy[:80] + "…"
+	}
+	if submittedBy == "" {
+		submittedBy = submitterFromRequest(r)
+	}
+	jobID, taskIDs, err := s.store.CreateJob(name, submittedBy, req.Tasks)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.logf("新任务 %s 「%s」: %d 个子任务, 池=%s", jobID, name, len(taskIDs), req.Tasks[0].Pool)
+	s.logf("新任务 %s 「%s」: %d 个子任务, 池=%s, 发起=%s", jobID, name, len(taskIDs), req.Tasks[0].Pool, submittedBy)
 	writeJSON(w, http.StatusCreated, proto.CreateJobResp{JobID: jobID, TaskIDs: taskIDs})
 }
 

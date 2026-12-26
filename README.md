@@ -275,6 +275,8 @@ cshare cancel <job-id>        # 取消该批次里还在排队的子任务（运
 
 日志：看板「日志」面板实时显示 master 与任务日志（任务发出/结束与节点上的完成/失败行都带节点名，如 `任务发出: t-xxx → 节点 yms-Mac-mini`），保留最近 2000 条在内存环形缓冲中，每 1.5s 增量刷新（`GET /api/logs?after=<seq>`），右上角「清空」调用 `DELETE /api/logs` 清空记录（同时通知其他已打开的看板）；清空只针对看板记录，不截断磁盘上的 `app.log` / `master.log`。follower 的看板会代理到 leader 查看集群日志。
 
+任务列表固定高度（约 10 行）内部滚动、表头吸顶；「发起」列与任务详情显示提交者。`cshare run` 会自动带上 `user@host`（`POST /api/jobs` 的 `submitted_by`，如 `ymguo@yms-Mac-mini`），旧版客户端未带时回退为请求来源 IP；任务批次卡片、日志（`新任务 ... 发起=...`）同样记录。
+
 ### 7) 任务状态与退出码
 
 状态：`pending` 排队 → `running` → `done` / `failed` / `timeout` / `canceled` / `lost`。

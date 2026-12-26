@@ -13,15 +13,38 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
+	"cshare/internal/hostname"
 	"cshare/internal/proto"
 	"cshare/internal/toolchain"
 )
+
+// localSubmitter identifies the machine/user running `cshare run`, e.g.
+// "ymguo@yms-Mac-mini".
+func localSubmitter() string {
+	host := hostname.Friendly()
+	name := ""
+	if u, err := user.Current(); err == nil {
+		name = u.Username
+	}
+	if i := strings.LastIndexAny(name, `\/`); i >= 0 {
+		name = name[i+1:]
+	}
+	switch {
+	case name != "" && host != "":
+		return name + "@" + host
+	case host != "":
+		return host
+	default:
+		return name
+	}
+}
 
 // CmdRun implements `cshare run`.
 func CmdRun(ctx context.Context, args []string) error {
@@ -150,7 +173,7 @@ func CmdRun(ctx context.Context, args []string) error {
 	if shownName == "" {
 		shownName = truncate(cmdStr, 60)
 	}
-	req := proto.CreateJobReq{Name: shownName, Tasks: specs}
+	req := proto.CreateJobReq{Name: shownName, SubmittedBy: localSubmitter(), Tasks: specs}
 	var resp proto.CreateJobResp
 	startWall := time.Now()
 	if err := c.doJSON(ctx, "POST", "/api/jobs", req, &resp, 60*time.Second); err != nil {

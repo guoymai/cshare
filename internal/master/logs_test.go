@@ -156,3 +156,48 @@ func TestNodeSlotsLogOnlyOnChange(t *testing.T) {
 		t.Fatalf("limit change should be logged with node name: %+v", logs.Entries)
 	}
 }
+
+func TestJobSubmitterRecorded(t *testing.T) {
+	s, err := New(Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doReq(t, s, "POST", "/api/jobs", "127.0.0.1:5555", proto.CreateJobReq{
+		Name: "from-cli", SubmittedBy: "alice@macmini",
+		Tasks: []proto.TaskSpec{{Cmd: "echo hi", Label: "echo hi"}},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job: %d %s", rec.Code, rec.Body.String())
+	}
+	// No submitted_by (older CLI): fall back to the requester IP.
+	rec = doReq(t, s, "POST", "/api/jobs", "192.168.31.173:5555", proto.CreateJobReq{
+		Name: "from-old-cli", Tasks: []proto.TaskSpec{{Cmd: "echo hi"}},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job 2: %d %s", rec.Code, rec.Body.String())
+	}
+
+	st := getState(t, s, "127.0.0.1:5555")
+	byName := map[string]proto.Job{}
+	for _, j := range st.Jobs {
+		byName[j.Name] = j
+	}
+	if got := byName["from-cli"].SubmittedBy; got != "alice@macmini" {
+		t.Fatalf("job submitter = %q, want alice@macmini", got)
+	}
+	if got := byName["from-old-cli"].SubmittedBy; got != "192.168.31.173" {
+		t.Fatalf("fallback submitter = %q, want requester IP", got)
+	}
+	for _, task := range st.Tasks {
+		if task.JobName == "from-cli" && task.SubmittedBy != "alice@macmini" {
+			t.Fatalf("task submitter = %q, want alice@macmini", task.SubmittedBy)
+		}
+		if task.JobName == "from-old-cli" && task.SubmittedBy != "192.168.31.173" {
+			t.Fatalf("task fallback submitter = %q", task.SubmittedBy)
+		}
+	}
+	logs := decodeLogs(t, s, "")
+	if !hasLogContaining(logs.Entries, "新任务", "from-cli", "发起=alice@macmini") {
+		t.Fatalf("job creation log should include submitter: %+v", logs.Entries)
+	}
+}

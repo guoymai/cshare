@@ -121,6 +121,7 @@ type Task struct {
 	Status        string   `json:"status"`
 	NodeID        string   `json:"node_id,omitempty"`
 	NodeName      string   `json:"node_name,omitempty"`
+	SubmittedBy   string   `json:"submitted_by,omitempty"` // who submitted this task (user@host or IP)
 	Attempts      int      `json:"attempts,omitempty"`
 	CreatedAt     int64    `json:"created_at"`
 	StartedAt     int64    `json:"started_at,omitempty"`
@@ -151,24 +152,26 @@ type TaskResult struct {
 
 // Job is a batch of tasks submitted together.
 type Job struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	CreatedAt  int64  `json:"created_at"`
-	FinishedAt int64  `json:"finished_at,omitempty"`
-	Status     string `json:"status"` // running | done | failed | canceled
-	Total      int    `json:"total"`
-	Pending    int    `json:"pending"`
-	Running    int    `json:"running"`
-	Done       int    `json:"done"`
-	Failed     int    `json:"failed"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	SubmittedBy string `json:"submitted_by,omitempty"` // who submitted this job
+	CreatedAt   int64  `json:"created_at"`
+	FinishedAt  int64  `json:"finished_at,omitempty"`
+	Status      string `json:"status"` // running | done | failed | canceled
+	Total       int    `json:"total"`
+	Pending     int    `json:"pending"`
+	Running     int    `json:"running"`
+	Done        int    `json:"done"`
+	Failed      int    `json:"failed"`
 
 	TaskIDs []string `json:"-"`
 }
 
 // CreateJobReq is the body of POST /api/jobs.
 type CreateJobReq struct {
-	Name  string     `json:"name"`
-	Tasks []TaskSpec `json:"tasks"`
+	Name        string     `json:"name"`
+	SubmittedBy string     `json:"submitted_by,omitempty"`
+	Tasks       []TaskSpec `json:"tasks"`
 }
 
 // CreateJobResp is returned by POST /api/jobs.

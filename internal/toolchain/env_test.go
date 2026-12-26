@@ -77,6 +77,15 @@ func TestResolveNodeEnv(t *testing.T) {
 		t.Fatalf("node@20 darwin-x64: %+v", old.Sources)
 	}
 
+	// Node 26 (current) on Apple Silicon.
+	newer, err := ResolveEnv("node@26", "darwin", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newer.Version != "26.15.1" || !strings.HasSuffix(newer.Sources[0].URL, "/node/v26.15.1/node-v26.15.1-darwin-arm64.tar.gz") {
+		t.Fatalf("node@26: %+v", newer)
+	}
+
 	if _, err := ResolveEnv("node@99", "darwin", "arm64"); err == nil {
 		t.Fatal("node@99 should fail")
 	}

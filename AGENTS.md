@@ -15,7 +15,7 @@
 
 1. **单文件、零依赖**：一个 Go 二进制跑 master / agent / CLI，交叉编译到 macOS(arm64/amd64)、Windows(amd64)、Linux(amd64/arm64)，节点机器不需要预装 Go/Python/Docker；Go 工具链只在开发/构建机使用。除 `gopsutil`、`x/sys`、Windows 面板的 `lxn/walk` 外不轻易加依赖。
 2. **零配置、每个节点都是入口**：每台机器都运行 `cshare master`（或菜单栏 App / Windows 面板），UDP 7978 自动发现、自动选举 leader；follower 反向代理集群 API 并贡献本机算力；默认无口令开放模式（信任局域网；可 `--token` 收紧）。任何机器的 `cshare run` / `cshare status` 都可用。
-3. **任务切片并行**：`--sync DIR` 打包源码（内容 sha256 前 12 位作 bundle ID，节点缓存复用）、`--items FILE` 每行一个任务项（命令里 `{item}`/`{}` 自动 shell 转义替换）、`--artifact 'glob'` 回收产物、`--collect DIR` 合并回收、`--env node@22` 等便携环境包、`--dir` 子目录、`--timeout`、`--retry`、`--pool`（`any` / `arm64` / `darwin-arm64` 等）。
+3. **任务切片并行**：`--sync DIR` 打包源码（内容 sha256 前 12 位作 bundle ID，节点缓存复用；gzip 后上限 512MB；默认排除 `.git`/`node_modules` 等，支持 `--exclude PAT` 与根目录 `.cshareignore`）、`--items FILE` 每行一个任务项（命令里 `{item}`/`{}` 自动 shell 转义替换）、`--artifact 'glob'` 回收产物、`--collect DIR` 合并回收、`--env node@22`/`node@26`/`python@3.12`/`zig` 便携环境包、`--dir` 子目录、`--timeout`、`--retry`、`--pool`（`any` / `arm64` / `darwin-arm64` 等）。**任务工作目录 `runs/<taskID>` 结束即删，构建产物必须用 `--artifact`（+ `--collect`）回收，事后不能从节点取**。
 4. **跨平台硬约束**：原生二进制产物只在同 `系统-架构` 通用，所以有池（pool）概念；跨架构编译靠 `zig cc`（Windows 节点可 `zig cc -target aarch64-macos` 产出 Mach-O）。这是已知设计边界，不是 bug。
 5. **一切可见**：看板与 CLI 必须能看清——节点名、当前版本、任务发起人（`user@host`）、耗时（运行中「已用」/结束「耗时」）、实时日志（带节点名、可清空）、批次/子任务状态、环境管理、升级进度。界面与日志文案一律**简体中文**。
 6. **可靠性与性能**：超时杀整个进程树；节点失联任务重排；`--retry N` 失败/超时自动重新入队并**优先换节点**（`FailedNodes`），`cshare retry <job-id>` 只重跑失败子任务；产物/代码包必须**流式**落盘（不整包进内存），回收**并发**且边跑边收。
@@ -33,6 +33,7 @@
 | 日志面板 | master 内存环形缓冲 2000 条，`GET /api/logs?after=<seq>` 增量、`DELETE /api/logs` 清空（不影响磁盘日志）；日志带节点名/发起人 | `internal/master/logbuf.go`, `web/dashboard.html` |
 | 任务追踪 | 卡片显示发起人、耗时；任务固定高度滚动+吸顶表头；详情抽屉 stdout/stderr/产物 | `internal/master/web/dashboard.html` |
 | 产物 P0 优化 | 打包流式写临时 zip（已压缩扩展名 Store，其余 BestSpeed）、上传/下载流式、master 临时文件+rename、CLI 并发回收+增量入队+按任务顺序合并 | `internal/agent/artifacts.go`, `internal/master/store*.go`, `internal/cli/run.go` |
+| 同步排除与上限 | `--sync` 支持 `--exclude PAT` 与根目录 `.cshareignore`（默认仍排除 `.git`/`node_modules` 等）；上限按压缩后 512MB 判定（与 master 一致），超限报错列出占用最大的顶层目录；任务产物上限提升到 zip 512MB / 单文件 256MB / 合计 512MB；新增 `node@26`（26.15.1）便携环境 | `internal/cli/run.go` (`packDir`), `internal/agent/artifacts.go`, `internal/master/store.go`, `internal/toolchain/env.go` |
 | 自动重试 | `--retry N`（上限 20），failed/timeout 重新入队，优先换节点；节点失联默认重排一次，`--retry` 放宽到 `1+N`；看板显示「重试中」 | `internal/master/store.go` (`CompleteTask`/`Pull`/`Reap`), `retry_test.go` |
 | 失败批次重提 | `cshare retry <job-id> [--retry N] [--name] [--wait=false]` 复用原 TaskSpec 重提 failed/timeout/lost 子任务 | `internal/cli/retry.go` |
 | 多平台自升级 | 见 1.2-7；Unix `syscall.Exec` 原地重启（.app 内自动重签），Windows 由面板（`CSHARE_PANEL=1`）检测 `<exe>.upgrade` 标记重启；成功后清理 `.bak` | `internal/master/store_upgrade.go`, `server_upgrade.go`, `internal/agent/upgrade*.go`, `internal/cli/upgrade.go`, `winapp/process.go` |
@@ -46,7 +47,7 @@
   2. 看板失败批次/任务的「重试」按钮（现只有自动重试 + CLI `cshare retry`）。
   3. `dist/cshare-windows-setup.exe` 安装包仍停留在 v0.8.1 时代打包（新装机器装完是 0.8.1，可自升级；要同步需在 Windows 上重跑 `.\winapp\build.ps1`，本机无法生成安装包）。
   4. 外部技能仓库 `guoymai/my-skill` 的 `cshare-cluster/` 文档尚未同步最新 `--retry` / `cshare retry` / `cshare upgrade` 用法。
-- **已知设计限制（不要当作 bug 修）**：master 状态纯内存，重启/leader 重选后任务与历史清空（bundle/产物/升级清单在磁盘）；单任务 stdout/stderr 各截 1MB、产物 zip ≤64MB、bundle ≤512MB、单文件产物 ≤32MB；HTTP 明文无 TLS，仅可信局域网；任务以 agent 用户权限执行，无沙箱；Windows 任务经 `cmd /C`，命令内含嵌入双引号会被 cmd 解析打断。
+- **已知设计限制（不要当作 bug 修）**：master 状态纯内存，重启/leader 重选后任务与历史清空（bundle/产物/升级清单在磁盘）；单任务 stdout/stderr 各截 1MB、产物 zip ≤512MB（单文件 ≤256MB、单任务合计 ≤512MB）、bundle ≤512MB（按压缩后 `.tgz` 计，另有 4GB 原始大小保护）；任务工作目录 `runs/<taskID>` 结束即删（产物只能经 `--artifact`/`--collect` 回收）；HTTP 明文无 TLS，仅可信局域网；任务以 agent 用户权限执行，无沙箱；Windows 任务经 `cmd /C`，命令内含嵌入双引号会被 cmd 解析打断。
 - **`README.md` 是用户手册的唯一来源**，功能改动必须同步（参数、示例、限制、目录结构）。
 
 ---

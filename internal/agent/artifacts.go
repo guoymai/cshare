@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	maxArtifactFileBytes  = 32 << 20
-	maxArtifactTotalBytes = 60 << 20
+	maxArtifactFileBytes  = 256 << 20
+	maxArtifactTotalBytes = 512 << 20
 )
 
 // limitedBuffer keeps at most limit bytes and records truncation.

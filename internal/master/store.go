@@ -22,7 +22,7 @@ import (
 const (
 	DefaultTaskTimeoutSec = 600
 	MaxBundleBytes        = 512 << 20
-	MaxArtifactBytes      = 64 << 20
+	MaxArtifactBytes      = 512 << 20
 	MaxResultBytes        = 8 << 20 // request body limit for task results (stdout+stderr)
 	NodeOnlineWindowMS    = 30_000
 	NodeDeadWindowMS      = 60_000

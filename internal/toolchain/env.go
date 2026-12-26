@@ -124,7 +124,7 @@ func versionLess(a, b string) bool {
 
 const defaultNodeVersion = "22.12.0"
 
-var nodeVersions = []string{"20.18.1", "22.12.0", "24.11.0"}
+var nodeVersions = []string{"20.18.1", "22.12.0", "24.11.0", "26.15.1"}
 
 var nodePlatforms = map[string]struct{ tok, ext string }{
 	"darwin/arm64":  {"darwin-arm64", "tar.gz"},

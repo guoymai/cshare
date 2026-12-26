@@ -6,7 +6,7 @@ import "time"
 // Version is the cshare build version. These are vars (not consts) so release
 // builds can stamp them via -ldflags "-X cshare/internal/proto.Version=...".
 var (
-	Version   = "0.8.3"
+	Version   = "0.8.4"
 	Commit    = ""
 	BuildTime = ""
 )

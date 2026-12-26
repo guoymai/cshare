@@ -174,7 +174,7 @@ cshare run --env zig -- "zig version"
 cshare run --env FOO=bar --env node@22 -- "echo $FOO && node -v"   # K=V 仍是环境变量
 ```
 
-- 支持 `node`（`--env node`、`@20`/`@22`/`@24`，默认 22.12.0，含 npm）、`python`（`@3.11`/`@3.12`/`@3.13`/`@3.14`，默认 3.12.16，python-build-standalone，含 pip/venv）、`zig`（自带 clang/libc，可当 `cc` 用）。
+- 支持 `node`（`--env node`、`@20`/`@22`/`@24`/`@26`，默认 22.12.0，含 npm）、`python`（`@3.11`/`@3.12`/`@3.13`/`@3.14`，默认 3.12.16，python-build-standalone，含 pip/venv）、`zig`（自带 clang/libc，可当 `cc` 用）。
 - 平台 `darwin-arm64` / `darwin-amd64` / `linux-amd64` / `linux-arm64` / `windows-amd64` 各自拉取本平台包（Windows 自动选 `node.exe` / `python.exe` 布局）。
 - 下载源优先国内镜像（node：npmmirror 二进制镜像；python：npmmirror 的 `python-build-standalone`；zig：npmmirror npm 包），失败自动回退官方源（nodejs.org / GitHub / ziglang.org）。
 - 执行时 PATH 前置所声明环境包的 bin 目录，再是 cshare 的 `tools/bin`，最后是系统 PATH；环境下载不计入任务超时。若某节点无法下载（例如离线/防火墙），任务在该节点失败并给出原因，其他节点不受影响。
@@ -197,7 +197,7 @@ cshare upgrade --check
 cshare upgrade --from-dir dist --publish-only
 ```
 
-- 版本号来自 `build.sh` 的 `CSHARE_VERSION`（默认 `0.8.0`）与 git short commit / 构建时间；`cshare version` 可查看。`cshare upgrade` 会把 `dist/manifest.json`（版本 + 各平台 sha256）和二进制上传到 leader 的 `<data>/upgrades/<version>/` 缓存，节点只经 leader 在局域网内下载（`GET /api/upgrades/{version}/{os}/{arch}/bin`），无需各节点能访问外网。
+- 版本号来自 `build.sh` 的 `CSHARE_VERSION`（默认 `0.8.4`）与 git short commit / 构建时间；`cshare version` 可查看。`cshare upgrade` 会把 `dist/manifest.json`（版本 + 各平台 sha256）和二进制上传到 leader 的 `<data>/upgrades/<version>/` 缓存，节点只经 leader 在局域网内下载（`GET /api/upgrades/{version}/{os}/{arch}/bin`），无需各节点能访问外网。
 - 下发通过心跳进行（`HeartbeatResp.upgrade`，带版本/尝试号/sha256/相对 URL）；节点状态（`pending` / `downloading` / `verifying` / `waiting` / `applying` / `failed` / `done`）随 `GET /api/state` 的 `nodes[].upgrade` 返回，看板节点卡片显示当前版本、可升级按钮与升级进度；顶部 `upgrade` 字段为已发布版本与已缓存平台。
 - 节点收到升级指令后：下载到 `<workdir>/upgrade/cshare.new` → 校验 sha256 → 停止拉取新任务并等待运行中的任务结束 → 替换并重启。应用前写 `<workdir>/upgrade/pending.json` 升级标记，并在 `<workdir>/upgrade/cshare.bak` 保留旧版本（Windows 为 exe 旁的 `.bak`）。
 - **平台差异**：macOS / Linux 用原子 rename 替换并 `syscall.Exec` 原地重启（PID 不变，菜单栏应用无感；若二进制在 `.app` 包内会自动 `codesign --force --deep --sign -` 重签）。Windows 把运行中的 exe 改名为 `.bak` 后换上新的：在管理面板（`CSHARE_PANEL=1`）下写入 `<exe>.upgrade` 标记由面板自动重启服务；独立运行则拉起新进程后退出旧进程。
@@ -216,7 +216,7 @@ cshare run --timeout 30 -- 'sleep 100'               # 超时被杀，状态 tim
 cshare run --retry 2 -- 'flaky-test'                 # 失败/超时自动重试 2 次（每次重新排队，优先换个节点）
 ```
 
-常用参数：`--master` `--token` `--pool` `--sync DIR` `--dir SUB` `--items FILE` `--artifact GLOB`（可重复）`--collect DIR` `--env K=V`（环境变量）或 `--env node@22`（便携环境包，可重复）`--timeout 秒` `--retry N` `--name 批次名` `--label 任务名` `--wait=false` `--quiet`。
+常用参数：`--master` `--token` `--pool` `--sync DIR`（可用 `--exclude PAT` 或 `DIR/.cshareignore` 额外排除）`--dir SUB` `--items FILE` `--artifact GLOB`（可重复）`--collect DIR` `--env K=V`（环境变量）或 `--env node@22`（便携环境包，可重复）`--timeout 秒` `--retry N` `--name 批次名` `--label 任务名` `--wait=false` `--quiet`。
 环境变量 `CSHARE_MASTER` / `CSHARE_TOKEN` 可省掉每次都传 `--master/--token`。
 
 ### 2) 切片并行：`--items`
@@ -255,7 +255,8 @@ cc lib/src/*.o -o app && ./app
 
 要点：
 - `--sync` 只在内容变化时产生新 bundle（内容 sha256 前 12 位做 ID），节点按 ID 缓存，不会重复下载；每个任务执行时把 bundle **复制到独立工作目录** `runs/<taskID>`，并发任务互不污染，结束即删
-- 代码包上限 512MB；打包排除 `.git .hg .svn .idea .vscode .cshare node_modules .venv venv __pycache__ .DS_Store`
+- 代码包上限 **压缩后 512MB**（按 gzip 后的 `.tgz` 大小判断，原始目录过大只做 4GB 保护性中止）；默认排除 `.git .hg .svn .idea .vscode .cshare node_modules .venv` `venv __pycache__ .DS_Store`；还可额外排除：`--exclude PAT`（可重复；不带 `/` 匹配任意层级名称如 `.repos`、`*.log`，带 `/` 匹配相对路径如 `apps/*/dist`，`**` 匹配任意层目录如 `docs/build/**`）或在同步根目录放 `.cshareignore`（每行一个模式，`#` 注释，如写 `.repos`）。超过上限时错误信息会列出占用最大的顶层目录，方便决定排除什么
+- **任务工作目录 `runs/<taskID>` 在任务结束（成功、失败或重试）后立即删除**：构建产物必须在提交时用 `--artifact` 声明（支持 `* ? []`，匹配到目录会递归打包），需要落到本地再加 `--collect DIR`；否则节点上的输出会随工作目录一起清掉，事后无法从节点取回
 - 无 `--sync` 时任务在节点空目录里执行（只适合 `uname`、`go version` 这类不依赖源码的命令）
 - `--dir sub` 指定任务在代码包内的子目录执行
 - `--collect` 解压合并所有命中产物到本地目录（保留相对路径）
@@ -374,7 +375,7 @@ schtasks /Create /F /TN "cshare-agent" /SC ONSTART /RU SYSTEM ^
 
 ## 限制与注意事项
 
-- 单任务 stdout / stderr 各截断 1MB（超出有提示）；任务产物 zip ≤ 64MB；单个代码包 ≤ 512MB；单文件产物 ≤ 32MB
+- 单任务 stdout / stderr 各截断 1MB（超出有提示）；单个任务产物 zip ≤ 512MB（单文件 ≤ 256MB，单任务产物合计 ≤ 512MB）；代码包压缩后 ≤ 512MB
 - `--artifact` 只支持 `* ? []` 通配（不支持 `{a,b}`）；只能相对工作目录，不能写绝对路径
 - Windows 上命令用 `cmd /C` 语法；`{item}` 占位符不要手动加引号（工具按当前提交机 OS 自动转义；从 mac 给 Windows 池提交含空格/特殊字符的 items 时，请改在 Windows 上用 exe 提交）
 - 取消（`cancel`）只取消排队中的子任务；已开始运行的任务没有强制 kill（会正常跑完，超时由 `--timeout` 兜底）

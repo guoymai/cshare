@@ -67,8 +67,10 @@ func CmdRun(ctx context.Context, args []string) error {
 	quiet := fs.Bool("quiet", false, "安静模式：不打印每个任务的完成日志")
 	var envs multiFlag
 	var artifacts multiFlag
+	var excludes multiFlag
 	fs.Var(&envs, "env", "环境变量 K=V（可重复）")
 	fs.Var(&artifacts, "artifact", "执行后回收的文件通配符，相对工作目录（可重复），如 --artifact 'build/*.o'")
+	fs.Var(&excludes, "exclude", "同步时排除的文件/目录模式（可重复），如 --exclude .repos；也可在同步根目录写 .cshareignore")
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printRunUsage()
@@ -114,7 +116,7 @@ func CmdRun(ctx context.Context, args []string) error {
 	// Upload code bundle if requested.
 	bundleID := ""
 	if *syncDir != "" {
-		packPath, packSize, nfiles, err := packDir(*syncDir)
+		packPath, packSize, nfiles, err := packDir(*syncDir, excludes)
 		if err != nil {
 			return err
 		}
@@ -307,10 +309,13 @@ func printRunUsage() {
   --master URL        master 地址（默认 $CSHARE_MASTER 或 http://127.0.0.1:7979）
   --token TOKEN       集群 token（默认 $CSHARE_TOKEN）
   --pool P            节点池: any(默认) | arm64 | amd64 | darwin-arm64 | windows-amd64 ...
-  --sync DIR          打包 DIR 上传为代码包，节点解压后在其中执行
+  --sync DIR          打包 DIR 上传为代码包（gzip 后上限 512 MB），节点解压后在其中执行
+  --exclude PAT       打包 --sync 时排除（可重复）：不带 / 匹配任意层级名称（如 .repos、*.log），
+                      带 / 匹配相对路径（如 apps/*/dist、docs/build/**）；也可在 DIR 根放 .cshareignore
   --dir SUB           任务工作目录（相对代码包根目录）
   --items FILE        每行一个任务项，命令里的 {item} 或 {} 会被替换为该项
-  --artifact GLOB     执行后回收工作目录中匹配的文件（可重复），配合 --collect 取回
+  --artifact GLOB     执行后回收工作目录中匹配的文件（可重复），配合 --collect 取回；
+                      文件通配符支持 * ? []，目录会递归；任务目录结束即删，产物务必用它回收
   --collect DIR       把回收到的产物 zip 解压合并到本地 DIR
   --env K=V           附加环境变量（可重复）
   --env node@22       便携环境包（节点自动下载缓存，无需预装）：node / python@3.12 / zig
@@ -509,11 +514,149 @@ var bundleExcludes = map[string]bool{
 	"node_modules": true, ".venv": true, "venv": true, "__pycache__": true, ".DS_Store": true,
 }
 
-const maxBundleLocal = 500 << 20
+const (
+	// maxBundleLocal caps the compressed .tgz size; keep it in sync with
+	// master.MaxBundleBytes so a bundle accepted locally is never rejected by
+	// the master with 413.
+	maxBundleLocal = 512 << 20
+	// maxBundleRawLocal guards against accidentally syncing enormous trees
+	// (datasets, VM images) while the archive streams to disk; the real limit
+	// is the compressed size above.
+	maxBundleRawLocal = 4 << 30
+	// syncIgnoreFile is an optional per-project ignore list at the sync root,
+	// one pattern per line ("#" starts a comment).
+	syncIgnoreFile = ".cshareignore"
+)
 
-// packDir tars+gzips a directory (with excludes) into a temp file on disk so
-// the archive is never held in memory, returning its path, size and file count.
-func packDir(dir string) (path string, size int64, files int, err error) {
+// normalizeSyncPattern cleans one --exclude / .cshareignore entry.
+func normalizeSyncPattern(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimPrefix(p, "/")
+	p = strings.TrimSuffix(p, "/")
+	return p
+}
+
+// loadSyncExcludes reads <dir>/.cshareignore (optional) plus extra CLI
+// patterns, validating glob syntax up front.
+func loadSyncExcludes(dir string, extra []string) ([]string, error) {
+	var pats []string
+	raw, err := os.ReadFile(filepath.Join(dir, syncIgnoreFile))
+	if err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			pats = append(pats, line)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("读取 %s 失败: %w", syncIgnoreFile, err)
+	}
+	pats = append(pats, extra...)
+	out := make([]string, 0, len(pats))
+	for _, raw := range pats {
+		p := normalizeSyncPattern(raw)
+		if p == "" {
+			continue
+		}
+		for _, part := range strings.Split(p, "/") {
+			if part == "**" {
+				continue
+			}
+			if _, err := path.Match(part, "x"); err != nil {
+				return nil, fmt.Errorf("无效的排除模式 %q: %w", raw, err)
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// syncPatternMatches reports whether rel (slash path) or base matches p.
+// A pattern without "/" matches a base name at any depth (".repos", "*.log");
+// a pattern with "/" matches the path relative to the sync root
+// ("apps/*/dist"); "**" matches any number of directories ("docs/**").
+func syncPatternMatches(p, rel, base string) bool {
+	if !strings.Contains(p, "/") {
+		ok, _ := path.Match(p, base)
+		return ok
+	}
+	if p == "**" {
+		return true
+	}
+	if strings.HasPrefix(p, "**/") {
+		rest := strings.TrimPrefix(p, "**/")
+		if !strings.Contains(rest, "/") {
+			ok, _ := path.Match(rest, base)
+			return ok
+		}
+		segs := strings.Split(rel, "/")
+		for i := range segs {
+			if ok, _ := path.Match(rest, strings.Join(segs[i:], "/")); ok {
+				return true
+			}
+		}
+	}
+	if strings.HasSuffix(p, "/**") {
+		prefix := strings.TrimSuffix(p, "/**")
+		if ok, _ := path.Match(prefix, rel); ok {
+			return true
+		}
+		if strings.HasPrefix(rel, prefix+"/") {
+			return true
+		}
+		return false
+	}
+	ok, _ := path.Match(p, rel)
+	return ok
+}
+
+// syncExcluded reports whether a file/dir should be left out of the bundle.
+func syncExcluded(relSlash, base string, patterns []string) bool {
+	if bundleExcludes[base] {
+		return true
+	}
+	for _, p := range patterns {
+		if syncPatternMatches(p, relSlash, base) {
+			return true
+		}
+	}
+	return false
+}
+
+// topLevelSummary renders the largest top-level entries of a sync tree for a
+// size-limit error message.
+func topLevelSummary(sizes map[string]int64) string {
+	type kv struct {
+		name string
+		size int64
+	}
+	list := make([]kv, 0, len(sizes))
+	for k, v := range sizes {
+		list = append(list, kv{k, v})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].size != list[j].size {
+			return list[i].size > list[j].size
+		}
+		return list[i].name < list[j].name
+	})
+	if len(list) > 5 {
+		list = list[:5]
+	}
+	parts := make([]string, 0, len(list))
+	for _, it := range list {
+		parts = append(parts, fmt.Sprintf("%s %s", it.name, humanBytes(int(it.size))))
+	}
+	return strings.Join(parts, "、")
+}
+
+// packDir tars+gzips a directory (default excludes + <dir>/.cshareignore +
+// extra patterns) into a temp file on disk, returning its path, compressed
+// size and file count. The 512 MB limit applies to the compressed archive.
+func packDir(dir string, extraExcludes []string) (path string, size int64, files int, err error) {
 	root := filepath.Clean(dir)
 	st, err := os.Stat(root)
 	if err != nil {
@@ -521,6 +664,10 @@ func packDir(dir string) (path string, size int64, files int, err error) {
 	}
 	if !st.IsDir() {
 		return "", 0, 0, fmt.Errorf("--sync 需要目录: %s", dir)
+	}
+	patterns, err := loadSyncExcludes(root, extraExcludes)
+	if err != nil {
+		return "", 0, 0, err
 	}
 	tmp, err := os.CreateTemp("", "cshare-bundle-*.tgz")
 	if err != nil {
@@ -537,6 +684,11 @@ func packDir(dir string) (path string, size int64, files int, err error) {
 	gz := gzip.NewWriter(tmp)
 	tw := tar.NewWriter(gz)
 	var total int64
+	topSize := map[string]int64{}
+	excludeHint := func() string {
+		return fmt.Sprintf("占用最大的顶层目录：%s。可用 --exclude <名称/路径>（可重复）或在同步根目录写 %s 排除不需要上传的内容",
+			topLevelSummary(topSize), syncIgnoreFile)
+	}
 	werr := filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
@@ -549,7 +701,10 @@ func packDir(dir string) (path string, size int64, files int, err error) {
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
-		if bundleExcludes[d.Name()] {
+		if relSlash == syncIgnoreFile {
+			return nil
+		}
+		if syncExcluded(relSlash, d.Name(), patterns) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -580,8 +735,13 @@ func packDir(dir string) (path string, size int64, files int, err error) {
 			return tw.WriteHeader(h)
 		case info.Mode().IsRegular():
 			total += info.Size()
-			if total > maxBundleLocal {
-				return fmt.Errorf("--sync 目录超过 %d MB 上限", maxBundleLocal>>20)
+			top := relSlash
+			if i := strings.IndexByte(top, '/'); i >= 0 {
+				top = top[:i]
+			}
+			topSize[top] += info.Size()
+			if total > maxBundleRawLocal {
+				return fmt.Errorf("--sync 目录原始大小超过 %s 上限，已中止；%s", humanBytes(maxBundleRawLocal), excludeHint())
 			}
 			h, err := tar.FileInfoHeader(info, "")
 			if err != nil {
@@ -625,6 +785,10 @@ func packDir(dir string) (path string, size int64, files int, err error) {
 	fi, serr := os.Stat(path)
 	if serr != nil {
 		err = serr
+		return "", 0, 0, err
+	}
+	if fi.Size() > maxBundleLocal {
+		err = fmt.Errorf("--sync 代码包压缩后 %s，超过 %s 上限；%s", humanBytes(int(fi.Size())), humanBytes(maxBundleLocal), excludeHint())
 		return "", 0, 0, err
 	}
 	return path, fi.Size(), files, nil

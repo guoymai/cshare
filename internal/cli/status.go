@@ -19,8 +19,8 @@ const onlineWindowMS = 30_000
 func statusFlags(name string) (*flag.FlagSet, *string, *string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	master := fs.String("master", "", "master 地址（默认 $CSHARE_MASTER 或 http://127.0.0.1:7979）")
-	token := fs.String("token", "", "集群 token（默认 $CSHARE_TOKEN）")
+	master := fs.String("master", "", "master 地址（默认 $CSHARE_MASTER；未设置时局域网自动发现，最后回退 http://127.0.0.1:7979）")
+	token := fs.String("token", "", "集群 token（默认 $CSHARE_TOKEN；自动发现时采用发现应答中的口令）")
 	return fs, master, token
 }
 

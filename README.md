@@ -87,7 +87,7 @@ cd cshare
 
 ```bash
 ./cshare-darwin-arm64 master --token mysecret --name mac-mini
-# 想全核参与：--slots 等于核数（默认 = 核数-1，留 1 核给系统）
+# 本机默认全部核心参与（槽位=核数）；--slots N 可限制最大槽位，控制台还能逐核勾选
 ```
 
 终端会打印看板地址，例如 `http://192.168.1.20:7979/?token=mysecret`。首次运行 macOS 可能弹窗询问是否允许接受传入连接，选允许。
@@ -115,8 +115,26 @@ export CSHARE_TOKEN=mysecret
 ```
 
 > 本机也可以单独当 master（不带 Mac mini）：`./cshare-darwin-amd64 master --token mysecret`
+>
+> 不想手填 IP / 口令：master 启动后，其他机器直接运行 `cshare agent`（不带任何参数）即可自动发现并加入；`cshare run -- 'uname -a'` 也会自动找到 master（见「使用手册 0) 自动发现」）。
 
 ## 使用手册
+
+### 0) 自动发现 / 自动加入（零配置）
+
+- **master 侧**：默认开启局域网 UDP 7978 自动发现应答（`--discover=false` 关闭；`--discover-port N` 或环境变量 `CSHARE_DISCOVER_PORT` 改端口）。
+- **agent 侧**：其他机器直接 `cshare agent`（不传 `--master` / `--token`）→ 自动探测同网段 master（UDP 7978）→ 采用发现应答里的集群口令 → 自动注册加入；暂时没有 master 时每 2 秒重试，master 后启动也能自动加入。
+- **CLI 侧**：`run` / `status` / `jobs` / `nodes` / `cancel` 未指定 `--master`（及 `$CSHARE_MASTER`）时同样自动发现 master 并取口令，`cshare run -- 'uname -a'` 即可在局域网任意机器零配置提交。
+- 显式传了 `--master` 或 `$CSHARE_MASTER` 时行为不变（手动地址优先）；只缺 `--token` 时也会尝试用发现应答补上（地址匹配时）。
+- 安全说明：发现应答默认携带集群口令（局域网 UDP 明文，与 HTTP 明文同级）；敏感网络可用 `--discover-token=false`（节点需显式 `--token`）或 `--discover=false` 完全关闭发现。
+- 无口令开放模式：master 不带 `--token` 启动时即开放模式，局域网内任意机器直接 `cshare agent` / `cshare run` 即可发现并加入，无需口令（本机 `cshare.app` / `cshare-topbar.app` 默认就是无口令启动）；需要校验时给 master 加 `--token <口令>`。
+
+### 0.5) 本机算力：在控制台勾选启用哪些资源
+
+- 打开本机看板（`http://127.0.0.1:7979/`），顶部「本机算力」面板把本机的 CPU 核心槽位逐个列成复选框，**默认全部勾选（全部参与）**。
+- 取消勾选某些核心：立即生效，主控不再向本机派发超过已勾选数量的并发任务；已在运行的任务继续跑完，排队任务转给其他节点（没有其他节点时继续等待）。「全选」「全不选」可一键切换；全部取消时本机不领取新任务。
+- 勾选结果持久保存在数据目录的 `local_resources.json`（默认 `~/.cshare/master/local_resources.json`），重启后保持；本机最大槽位数默认等于核数，可用 `master --slots N` 限制。
+- 仅本机访问（回环或本机网卡地址）可修改，远程打开看板只读；接口：`POST /api/local/resources`，body `{"units":[true,false,...]}`，返回更新后的 `local` 视图。
 
 ### 1) 通用任务：`cshare run`
 
@@ -299,6 +317,7 @@ cshare/
 ├── internal/
 │   ├── proto/proto.go          线上数据结构（Node/Task/Job/State…）
 │   ├── master/                 调度器 + HTTP API + 看板（store.go / server.go / web/dashboard.html）
+│   ├── discovery/              局域网 UDP 7978 自动发现（master 应答，agent/CLI 探测）
 │   ├── agent/                  工作节点（注册/心跳/拉任务/执行/打包产物；bundle.go 解压缓存、proc_*.go 杀进程树）
 │   └── cli/                    客户端命令实现（run.go / status.go / client.go）
 ├── build.sh                    交叉编译四个平台到 dist/

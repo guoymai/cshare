@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"cshare/internal/agent"
+	"cshare/internal/discovery"
 	"cshare/internal/proto"
 )
 
@@ -26,14 +27,17 @@ const pullHold = 25 * time.Second
 
 // Config configures the master server.
 type Config struct {
-	Listen    string
-	Token     string
-	DataDir   string
-	Logf      func(format string, args ...any)
-	Worker    bool   // also run a local agent inside the master process
-	AgentName string // name for the embedded local agent
-	Slots     int    // slots for the embedded local agent (0 = auto)
-	WorkDir   string // work dir for the embedded local agent
+	Listen        string
+	Token         string
+	DataDir       string
+	Logf          func(format string, args ...any)
+	Worker        bool   // also run a local agent inside the master process
+	AgentName     string // name for the embedded local agent
+	Slots         int    // max slots for the embedded local agent (0 = NumCPU, all cores)
+	WorkDir       string // work dir for the embedded local agent
+	Discover      bool   // answer LAN UDP discovery probes (zero-config agent join)
+	DiscoverToken bool   // include the cluster token in discovery replies
+	DiscoverPort  int    // UDP port for discovery (0 = discovery.DefaultUDPPort)
 }
 
 // Server is the scheduler + HTTP API + dashboard.
@@ -43,6 +47,7 @@ type Server struct {
 	mux   *http.ServeMux
 	logf  func(string, ...any)
 	srv   *http.Server
+	local *localCtrl
 }
 
 // DefaultDataDir returns ~/.cshare/master.
@@ -69,6 +74,9 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), logf: cfg.Logf}
+	if cfg.Worker {
+		s.local = newLocalCtrl(cfg.DataDir, cfg.WorkDir, cfg.Slots, st, cfg.Logf)
+	}
 	s.routes()
 	return s, nil
 }
@@ -97,6 +105,8 @@ func (s *Server) routes() {
 
 	m.HandleFunc("POST /api/bundles", s.auth(s.handleBundlePut))
 	m.HandleFunc("GET /api/bundles/{id}", s.auth(s.handleBundleGet))
+
+	m.HandleFunc("POST /api/local/resources", s.auth(s.handleLocalResources))
 }
 
 // Run listens and serves until ctx is canceled.
@@ -107,6 +117,10 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	s.srv = &http.Server{Handler: s.mux, ReadHeaderTimeout: 10 * time.Second}
+
+	if s.cfg.Discover {
+		go s.serveDiscovery(ctx, port)
+	}
 
 	go func() {
 		t := time.NewTicker(5 * time.Second)
@@ -122,11 +136,18 @@ func (s *Server) Run(ctx context.Context) error {
 	}()
 
 	if s.cfg.Worker {
+		slots := s.cfg.Slots
+		nodeID := ""
+		if s.local != nil {
+			slots = s.local.max
+			nodeID = s.local.nodeID
+		}
 		wc := agent.Config{
 			Master:  fmt.Sprintf("http://127.0.0.1:%d", port),
 			Token:   s.cfg.Token,
 			Name:    s.cfg.AgentName,
-			Slots:   s.cfg.Slots,
+			Slots:   slots,
+			NodeID:  nodeID,
 			WorkDir: s.cfg.WorkDir,
 			Logf:    s.logf,
 		}
@@ -155,6 +176,31 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 }
 
+// serveDiscovery answers LAN UDP discovery probes so agents and the CLI can
+// find this master without any manual address/token configuration.
+func (s *Server) serveDiscovery(ctx context.Context, httpPort int) {
+	dport := s.cfg.DiscoverPort
+	if dport <= 0 {
+		dport = discovery.DefaultUDPPort
+	}
+	host, _ := os.Hostname()
+	ann := discovery.Announce{
+		Magic:   discovery.Magic,
+		Name:    host,
+		URL:     fmt.Sprintf("http://127.0.0.1:%d", httpPort),
+		Version: proto.Version,
+	}
+	if ips := localIPv4s(); len(ips) > 0 {
+		ann.URL = fmt.Sprintf("http://%s:%d", ips[0], httpPort)
+	}
+	if s.cfg.DiscoverToken {
+		ann.Token = s.cfg.Token
+	}
+	if err := discovery.Serve(ctx, dport, ann, s.logf); err != nil && ctx.Err() == nil {
+		s.logf("UDP 自动发现不可用（UDP %d）: %v；HTTP 服务照常运行", dport, err)
+	}
+}
+
 func (s *Server) printBanner(port int) {
 	s.logf("cshare master %s 已启动，数据目录 %s", proto.Version, s.cfg.DataDir)
 	for _, ip := range localIPv4s() {
@@ -166,10 +212,38 @@ func (s *Server) printBanner(port int) {
 	}
 	s.logf("本机看板: http://127.0.0.1:%d   监听: %s", port, s.cfg.Listen)
 	if s.cfg.Token == "" {
-		s.logf("提示: 未设置 --token，局域网内任何设备都可以提交任务；建议加上 --token <你的口令>")
+		s.logf("开放模式: 未设置 --token，局域网内任何设备都能发现并自动加入（加 --token <口令> 可开启校验）")
 	}
 	if s.cfg.Worker {
 		s.logf("本机已同时作为工作节点加入集群（master --worker）")
+		if s.local != nil {
+			units, max := s.local.snapshot()
+			enabled := 0
+			for _, u := range units {
+				if u {
+					enabled++
+				}
+			}
+			s.logf("本机算力: 已启用 %d/%d 个槽位（默认全部参与，可在控制台勾选调整）", enabled, max)
+		}
+	}
+	if s.cfg.Discover {
+		dport := s.cfg.DiscoverPort
+		if dport <= 0 {
+			dport = discovery.DefaultUDPPort
+		}
+		note := ""
+		switch {
+		case s.cfg.Token == "":
+			note = "，无需口令"
+		case s.cfg.DiscoverToken:
+			note = "，应答携带集群口令"
+		case !s.cfg.DiscoverToken:
+			note = "，应答不含口令（agent 需显式 --token）"
+		}
+		s.logf("自动发现: 已开启（UDP %d%s）— 局域网内直接运行 cshare agent 即可自动加入", dport, note)
+	} else {
+		s.logf("自动发现: 已关闭（--discover=false）")
 	}
 }
 
@@ -254,7 +328,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.store.State())
+	st := s.store.State()
+	st.Local = s.localView(r)
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {

@@ -15,6 +15,18 @@ func defaultWorkDir() string {
 	return "./cshare-agent"
 }
 
+// LoadOrCreateNodeID returns the stable node id kept in dir (the default agent
+// work dir when dir is empty), creating the directory and id file if needed.
+// Master uses it so its local resource controls address the embedded worker
+// before that worker has registered.
+func LoadOrCreateNodeID(dir string) string {
+	if dir == "" {
+		dir = defaultWorkDir()
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	return loadOrCreateNodeID(dir)
+}
+
 // loadOrCreateNodeID keeps a stable node id across agent restarts.
 func loadOrCreateNodeID(dir string) string {
 	p := filepath.Join(dir, "node-id")

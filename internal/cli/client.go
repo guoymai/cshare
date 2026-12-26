@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"cshare/internal/discovery"
 )
 
 type client struct {
@@ -39,16 +41,45 @@ func envOr(key, def string) string {
 }
 
 // masterAndToken resolves --master/--token flags with env fallbacks.
+// When no master is given (flag or $CSHARE_MASTER), it falls back to LAN
+// auto-discovery and finally http://127.0.0.1:7979. When only the token is
+// missing and the master address is known, a brief discovery fills it in if
+// the discovered master matches the address.
 func masterAndToken(flagMaster, flagToken string) (string, string) {
-	m := flagMaster
+	m := strings.TrimSpace(flagMaster)
 	if m == "" {
-		m = envOr("CSHARE_MASTER", "http://127.0.0.1:7979")
+		m = strings.TrimSpace(os.Getenv("CSHARE_MASTER"))
 	}
-	t := flagToken
+	t := strings.TrimSpace(flagToken)
 	if t == "" {
-		t = envOr("CSHARE_TOKEN", "")
+		t = strings.TrimSpace(os.Getenv("CSHARE_TOKEN"))
 	}
-	return m, t
+	if m != "" {
+		if t == "" {
+			if ann, err := discovery.Discover(context.Background(), 400*time.Millisecond); err == nil && ann != nil && sameURL(ann.URL, m) {
+				t = ann.Token
+			}
+		}
+		return m, t
+	}
+	if ann, err := discovery.Discover(context.Background(), 800*time.Millisecond); err == nil && ann != nil {
+		if t == "" {
+			t = ann.Token
+		}
+		return ann.URL, t
+	}
+	return "http://127.0.0.1:7979", t
+}
+
+func sameURL(a, b string) bool {
+	norm := func(s string) string {
+		s = strings.TrimRight(strings.TrimSpace(s), "/")
+		if s != "" && !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+			s = "http://" + s
+		}
+		return s
+	}
+	return norm(a) == norm(b)
 }
 
 func (c *client) newReq(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {

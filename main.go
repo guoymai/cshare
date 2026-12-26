@@ -21,6 +21,7 @@ import (
 
 	"cshare/internal/agent"
 	"cshare/internal/cli"
+	"cshare/internal/discovery"
 	"cshare/internal/master"
 	"cshare/internal/proto"
 )
@@ -75,9 +76,12 @@ func cmdMaster(ctx context.Context, args []string) error {
 	data := fs.String("data", master.DefaultDataDir(), "数据目录（代码包与产物缓存）")
 	worker := fs.Bool("worker", true, "本机同时作为工作节点加入算力池（--worker=false 关闭）")
 	name := fs.String("name", "", "本机节点名称（默认主机名）")
-	slots := fs.Int("slots", 0, "本机节点并发槽位（0 = 自动：核数-1）")
+	slots := fs.Int("slots", 0, "本机节点最大并发槽位（0 = 自动：等于核数，默认全部参与；可在控制台勾选启用）")
 	work := fs.String("work", "", "本机节点工作目录（默认 ~/.cshare/agent）")
 	quiet := fs.Bool("quiet", false, "不打印日志")
+	discover := fs.Bool("discover", true, "局域网 UDP 自动发现（agent 可零配置自动加入；--discover=false 关闭）")
+	discoverToken := fs.Bool("discover-token", true, "发现应答中携带集群口令，便于自动加入（局域网明文，可 --discover-token=false 关闭）")
+	discoverPort := fs.Int("discover-port", discovery.Port(), "自动发现 UDP 端口（默认 7978；也可用环境变量 CSHARE_DISCOVER_PORT）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printMasterUsage()
@@ -86,14 +90,17 @@ func cmdMaster(ctx context.Context, args []string) error {
 		return err
 	}
 	srv, err := master.New(master.Config{
-		Listen:    *listen,
-		Token:     *token,
-		DataDir:   *data,
-		Logf:      timeLogf(*quiet),
-		Worker:    *worker,
-		AgentName: *name,
-		Slots:     *slots,
-		WorkDir:   *work,
+		Listen:        *listen,
+		Token:         *token,
+		DataDir:       *data,
+		Logf:          timeLogf(*quiet),
+		Worker:        *worker,
+		AgentName:     *name,
+		Slots:         *slots,
+		WorkDir:       *work,
+		Discover:      *discover,
+		DiscoverToken: *discoverToken,
+		DiscoverPort:  *discoverPort,
 	})
 	if err != nil {
 		return err
@@ -104,8 +111,8 @@ func cmdMaster(ctx context.Context, args []string) error {
 func cmdAgent(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	masterURL := fs.String("master", envOr("CSHARE_MASTER", ""), "master 地址，如 http://192.168.1.10:7979")
-	token := fs.String("token", envOr("CSHARE_TOKEN", ""), "集群口令")
+	masterURL := fs.String("master", envOr("CSHARE_MASTER", ""), "master 地址（默认 $CSHARE_MASTER；留空则局域网自动发现 master 并加入）")
+	token := fs.String("token", envOr("CSHARE_TOKEN", ""), "集群口令（默认 $CSHARE_TOKEN；自动发现时采用发现应答中的口令）")
 	name := fs.String("name", "", "节点名称（默认主机名），如 mac-mini / win-pc")
 	slots := fs.Int("slots", 0, "并发槽位（0 = 自动：核数-1；想全核跑设为等于核数）")
 	work := fs.String("work", "", "工作目录（默认 ~/.cshare/agent）")
@@ -154,20 +161,25 @@ func printMasterUsage() {
   --data DIR         数据目录（默认 ~/.cshare/master）
   --worker           本机同时作为工作节点（默认 true，--worker=false 关闭）
   --name NAME        本机节点名（默认主机名）
-  --slots N          本机并发槽位（0 = 自动：核数-1；等于核数即全核参与）
+  --slots N          本机最大并发槽位（0 = 自动：等于核数，默认全部参与；控制台可勾选启用）
   --work DIR         本机节点工作目录（默认 ~/.cshare/agent）
   --quiet            不打印日志
+  --discover         局域网 UDP 自动发现（默认 true；--discover=false 关闭）
+  --discover-token   发现应答包含集群口令，便于自动加入（默认 true；局域网明文，可 --discover-token=false 关闭）
+  --discover-port N  自动发现 UDP 端口（默认 7978；也可用环境变量 CSHARE_DISCOVER_PORT）
 `)
 }
 
 func printAgentUsage() {
-	fmt.Print(`用法: cshare agent --master http://<master-ip>:7979 [选项]
+	fmt.Print(`用法: cshare agent [--master http://<master-ip>:7979] [选项]
 
 把当前这台机器加入集群，成为工作节点。用它的全部空闲 CPU 核执行任务。
+不传 --master（也没有 $CSHARE_MASTER）时：自动在局域网内发现 master（UDP 7978）并加入；
+未传 --token 时自动采用发现应答中的集群口令 —— 零配置自动加入。
 
 选项:
-  --master URL      master 地址（也可用环境变量 CSHARE_MASTER）
-  --token TOKEN     集群口令（也可用环境变量 CSHARE_TOKEN）
+  --master URL      master 地址（默认 $CSHARE_MASTER；留空 = 自动发现）
+  --token TOKEN     集群口令（默认 $CSHARE_TOKEN；自动发现时自动获取）
   --name NAME       节点名，如 mac-mini / win-pc（默认主机名）
   --slots N         并发槽位（0 = 自动：核数-1；设成核数即全核参与）
   --work DIR        工作目录（默认 ~/.cshare/agent）
@@ -188,10 +200,16 @@ func usage() {
   cshare cancel <job-id>               取消批次里还在排队的子任务
   cshare version
 
-典型三机部署（master 跑在常开的机器上）:
+自动发现 / 自动加入（零配置，UDP 7978）:
+  cshare master 默认应答局域网发现；其他机器直接运行（不需要 --master/--token）:
+    cshare agent                        # 自动发现同网段 master 并加入，口令随发现应答自动获取
+  cshare run / status / jobs / nodes / cancel 未指定 --master 时同样自动发现 master。
+  master 侧: --discover=false 关闭发现；--discover-token=false 应答不带口令；--discover-port 改端口。
+
+典型部署（master 跑在常开的机器上；其他机器零配置自动发现加入）:
   本机:        cshare master --token mysecret --name mymac
-  Mac mini:    cshare agent --master http://<本机IP>:7979 --token mysecret --name mac-mini
-  Windows:     cshare.exe agent --master http://<本机IP>:7979 --token mysecret --name win-pc
+  Mac mini:    cshare agent                         # 自动发现 master 并加入（免 IP / 口令）
+  Windows:     cshare.exe agent                     # 同上；也可显式 --master http://<IP>:7979 --token mysecret
 
 提交一个任务:
   cshare run --token mysecret --sync . --pool arm64 -- make -j4

@@ -159,14 +159,30 @@ type Stats struct {
 	ActiveJobs  int `json:"active_jobs"`
 }
 
+// LocalView describes the local machine's compute resources as configured
+// from the dashboard (which CPU slots participate in the cluster).
+type LocalView struct {
+	NodeID       string `json:"node_id"`
+	NodeName     string `json:"node_name"`
+	Pool         string `json:"pool,omitempty"`
+	Cores        int    `json:"cores"`
+	MaxSlots     int    `json:"max_slots"`
+	EnabledSlots int    `json:"enabled_slots"`
+	Units        []bool `json:"units"` // len == MaxSlots; true = resource enabled
+	Running      int    `json:"running"`
+	Online       bool   `json:"online"`
+	Editable     bool   `json:"editable"` // true when the request comes from this machine
+}
+
 // StateView is the payload of GET /api/state (used by the dashboard).
 type StateView struct {
-	Now     int64   `json:"now"`
-	Version string  `json:"version"`
-	Nodes   []Node  `json:"nodes"`
-	Jobs    []Job   `json:"jobs"`
-	Tasks   []Task  `json:"tasks"`
-	Stats   Stats   `json:"stats"`
+	Now     int64      `json:"now"`
+	Version string     `json:"version"`
+	Nodes   []Node     `json:"nodes"`
+	Jobs    []Job      `json:"jobs"`
+	Tasks   []Task     `json:"tasks"`
+	Stats   Stats      `json:"stats"`
+	Local   *LocalView `json:"local,omitempty"`
 }
 
 // BundleResp is returned by POST /api/bundles.

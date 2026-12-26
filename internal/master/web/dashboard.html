@@ -87,6 +87,39 @@
   .panel-head h2{margin:0; font-size:14.5px; font-weight:600; letter-spacing:.5px}
   .panel-head .hint{font-size:12px; color:var(--dim); font-family:var(--mono)}
 
+  /* ---------- local resources ---------- */
+  .local-card{
+    background:linear-gradient(180deg, var(--panel2), var(--panel));
+    border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px 14px;
+  }
+  .local-head{display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:4px}
+  .local-head .lnode{font-size:14.5px; font-weight:600}
+  .local-head .lsum{font-size:12.5px; color:var(--muted)}
+  .local-head .lsum b{color:var(--cyan); font-weight:650}
+  .local-actions{margin-left:auto; display:flex; gap:6px}
+  .mini-btn{
+    font-size:11.5px; padding:3px 11px; border-radius:999px; cursor:pointer; font-family:var(--sans);
+    color:var(--muted); border:1px solid var(--line); background:rgba(255,255,255,.02);
+    transition:color .15s, border-color .15s;
+  }
+  .mini-btn:hover:not(:disabled){color:var(--text); border-color:rgba(34,211,238,.45)}
+  .mini-btn:disabled{opacity:.45; cursor:not-allowed}
+  .units{display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 10px}
+  .unit{
+    display:inline-flex; align-items:center; gap:7px; padding:7px 11px; border-radius:9px;
+    border:1px solid var(--line); background:rgba(148,163,184,.05); color:var(--dim);
+    font-size:12.5px; cursor:pointer; user-select:none;
+    transition:border-color .15s, background .15s, color .15s;
+  }
+  .unit:hover{border-color:rgba(34,211,238,.4)}
+  .unit.on{color:var(--text); background:rgba(34,211,238,.09); border-color:rgba(34,211,238,.45)}
+  .unit input{width:14px; height:14px; margin:0; accent-color:var(--cyan); cursor:pointer}
+  .unit input:disabled{cursor:not-allowed}
+  .unit.readonly{cursor:default}
+  .local-note{font-size:11.5px; color:var(--dim); line-height:1.6}
+  .local-note.warn{color:#fde68a}
+  .local-msg{margin-top:8px; font-size:12px; color:#fca5a5}
+
   /* ---------- nodes ---------- */
   .nodes{display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:14px}
   .node{
@@ -239,6 +272,14 @@
 <main>
   <div id="banner" class="hidden" style="margin-bottom:16px; padding:10px 14px; border:1px solid rgba(251,191,36,.35); background:rgba(251,191,36,.07); border-radius:10px; font-size:12.5px; color:#fde68a;"></div>
   <section id="stats" class="stats"></section>
+
+  <section class="panel hidden" id="localPanel">
+    <div class="panel-head">
+      <h2>本机算力</h2>
+      <span class="hint" id="localHint"></span>
+    </div>
+    <div id="localCard" class="local-card"></div>
+  </section>
 
   <section class="panel">
     <div class="panel-head">
@@ -404,6 +445,7 @@
     document.getElementById('clock').textContent = fmtClock(now);
     document.getElementById('foot').textContent = 'cshare v' + state.version + ' · 调度器时间 ' + new Date(now).toLocaleString() + ' · 每 1.5s 自动刷新';
     renderStats(state.stats || {});
+    renderLocal(state.local);
     renderNodes(state.nodes || [], now);
     renderJobs(state.jobs || [], now);
     renderTasks(state.tasks || [], now);
@@ -467,6 +509,132 @@
         '</article>'
       );
     }).join('');
+  }
+
+  // ---------- local compute resources ----------
+  const localPanel = document.getElementById('localPanel');
+  const localCard = document.getElementById('localCard');
+  const localHintEl = document.getElementById('localHint');
+  let localSig = '';
+  let localSaving = false;
+
+  function localMsg(text) {
+    const el = document.getElementById('localMsg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('hidden', !text);
+  }
+
+  function setLocalDisabled(dis) {
+    if (!lastState || !lastState.local || !lastState.local.editable) dis = true;
+    localCard.querySelectorAll('input[type=checkbox]').forEach(function (c) { c.disabled = dis; });
+    localCard.querySelectorAll('.mini-btn').forEach(function (b) { b.disabled = dis; });
+  }
+
+  function renderLocal(local) {
+    if (!local || !local.units || !local.units.length) {
+      localPanel.classList.add('hidden');
+      localSig = '';
+      return;
+    }
+    localPanel.classList.remove('hidden');
+    localHintEl.textContent = local.editable ? '勾选本机参与调度的算力槽位 · 默认全部参与' : '仅查看（在本机打开控制台可修改）';
+    const max = local.max_slots || local.units.length;
+    const label = local.node_name || local.node_id || '本机';
+    const sig = [local.node_id, max, local.editable ? 1 : 0].join('|');
+    if (sig !== localSig) {
+      localSig = sig;
+      let units = '';
+      for (let i = 0; i < max; i++) {
+        units += '<label class="unit' + (local.editable ? '' : ' readonly') + '" data-i="' + i + '">' +
+          '<input type="checkbox" data-i="' + i + '"' + (local.editable ? '' : ' disabled') + '>' +
+          '<span>核心 ' + (i + 1) + '</span></label>';
+      }
+      localCard.innerHTML =
+        '<div class="local-head">' +
+          '<span class="lnode"></span>' +
+          '<span class="pill"></span>' +
+          '<span class="lsum" id="localSum"></span>' +
+          '<div class="local-actions">' +
+            '<button class="mini-btn" data-act="all"' + (local.editable ? '' : ' disabled') + '>全选</button>' +
+            '<button class="mini-btn" data-act="none"' + (local.editable ? '' : ' disabled') + '>全不选</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="units">' + units + '</div>' +
+        '<div class="local-note" id="localNote"></div>' +
+        '<div class="local-msg hidden" id="localMsg"></div>';
+      localCard.querySelectorAll('input[type=checkbox]').forEach(function (c) {
+        c.addEventListener('change', saveLocal);
+      });
+      localCard.querySelectorAll('.mini-btn').forEach(function (b) {
+        b.addEventListener('click', function () {
+          const on = b.getAttribute('data-act') === 'all';
+          localCard.querySelectorAll('input[type=checkbox]').forEach(function (c) { c.checked = on; });
+          saveLocal();
+        });
+      });
+    }
+    const ln = localCard.querySelector('.lnode');
+    if (ln) ln.textContent = label;
+    const pill = localCard.querySelector('.pill');
+    if (pill) {
+      pill.textContent = local.pool || '本机';
+      pill.classList.toggle('off', !local.online);
+    }
+    if (!localSaving) {
+      localCard.querySelectorAll('input[type=checkbox]').forEach(function (c) {
+        const i = Number(c.getAttribute('data-i'));
+        const on = !!local.units[i];
+        c.checked = on;
+        c.parentElement.classList.toggle('on', on);
+      });
+    }
+    const en = local.enabled_slots || 0;
+    const sumEl = document.getElementById('localSum');
+    if (sumEl) sumEl.innerHTML = '已启用 <b>' + en + '</b> / ' + max + ' 槽位' + (local.running ? ' · 运行中 ' + local.running : '');
+    const noteEl = document.getElementById('localNote');
+    if (noteEl) {
+      let note = '取消勾选后主控不再向本机分配新任务，已在运行的任务会继续完成；修改立即生效并持久保存。';
+      if (!local.editable) {
+        note = '当前不是从本机访问：只能查看。需在本机打开控制台（http://127.0.0.1:7979）才能修改。';
+      } else if (en === 0) {
+        note = '未启用任何算力槽位：本机不再领取新任务，其他节点仍可继续执行排队任务。';
+      }
+      noteEl.textContent = note;
+      noteEl.className = 'local-note' + (local.editable && en === 0 ? ' warn' : '');
+    }
+  }
+
+  async function saveLocal() {
+    if (localSaving) return;
+    const boxes = Array.from(localCard.querySelectorAll('input[type=checkbox]'));
+    const units = boxes.map(function (c) { return !!c.checked; });
+    localSaving = true;
+    setLocalDisabled(true);
+    boxes.forEach(function (c) { c.parentElement.classList.toggle('on', !!c.checked); });
+    localMsg('');
+    try {
+      const r = await fetch(api('/api/local/resources'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ units: units })
+      });
+      if (!r.ok) {
+        let msg = 'HTTP ' + r.status;
+        try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (e) {}
+        throw new Error(msg);
+      }
+      const v = await r.json();
+      localSaving = false;
+      localSig = '';
+      renderLocal(v);
+      refresh();
+    } catch (e) {
+      localSaving = false;
+      localMsg('保存失败：' + (e && e.message ? e.message : e));
+      setLocalDisabled(false);
+      if (lastState && lastState.local) renderLocal(lastState.local);
+    }
   }
 
   function renderJobs(jobs, now) {

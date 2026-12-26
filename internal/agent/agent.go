@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 
+	"cshare/internal/discovery"
 	"cshare/internal/proto"
 )
 
@@ -29,6 +31,7 @@ type Config struct {
 	Token   string
 	Name    string // display name; defaults to hostname
 	Slots   int    // concurrent slots; 0 = NumCPU-1
+	NodeID  string // optional fixed node id (embedded worker); empty = load/create in WorkDir
 	WorkDir string // where bundles/scratch live; default ~/.cshare/agent
 	Logf    func(format string, args ...any)
 }
@@ -49,17 +52,23 @@ type agent struct {
 // Run blocks until ctx is canceled.
 func Run(ctx context.Context, cfg Config) error {
 	cfg.Master = strings.TrimRight(strings.TrimSpace(cfg.Master), "/")
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	if err := resolveMaster(ctx, &cfg); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
 	if cfg.Master == "" {
-		return errors.New("agent: --master is required (e.g. http://192.168.1.10:7979)")
+		return errors.New("agent: 未发现可用的 master")
 	}
 	if !strings.HasPrefix(cfg.Master, "http://") && !strings.HasPrefix(cfg.Master, "https://") {
 		cfg.Master = "http://" + cfg.Master
 	}
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = defaultWorkDir()
-	}
-	if cfg.Logf == nil {
-		cfg.Logf = func(string, ...any) {}
 	}
 	bundleDir := filepath.Join(cfg.WorkDir, "bundles")
 	for _, d := range []string{cfg.WorkDir, bundleDir, filepath.Join(cfg.WorkDir, "runs")} {
@@ -89,12 +98,16 @@ func Run(ctx context.Context, cfg Config) error {
 		slots = 1
 	}
 
+	nodeID := strings.TrimSpace(cfg.NodeID)
+	if nodeID == "" {
+		nodeID = loadOrCreateNodeID(cfg.WorkDir)
+	}
 	a := &agent{
 		cfg:       cfg,
 		slots:     slots,
 		cores:     cores,
 		host:      host,
-		nodeID:    loadOrCreateNodeID(cfg.WorkDir),
+		nodeID:    nodeID,
 		cli:       newClient(cfg.Master, cfg.Token),
 		bundleDir: bundleDir,
 		bundles:   newBundleManager(bundleDir, newClient(cfg.Master, cfg.Token)),
@@ -110,6 +123,72 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	<-ctx.Done()
 	return nil
+}
+
+// resolveMaster fills cfg.Master / cfg.Token automatically:
+//   - Master empty: loop LAN discovery until a master answers, then adopt its
+//     URL and token (an explicitly provided token wins).
+//   - Master set, Token empty: brief discovery to adopt the announced token
+//     when the announced master matches.
+func resolveMaster(ctx context.Context, cfg *Config) error {
+	if cfg.Master != "" {
+		if cfg.Token == "" {
+			if ann, err := discovery.Discover(ctx, 500*time.Millisecond); err == nil && ann != nil && sameMasterURL(ann.URL, cfg.Master) {
+				cfg.Token = ann.Token
+				if cfg.Token != "" {
+					cfg.Logf("已从局域网发现应答获取集群口令（%s）", cfg.Master)
+				}
+			}
+		}
+		return nil
+	}
+	cfg.Logf("未指定 --master，正在局域网内自动发现 cshare master（UDP %d）…", discovery.Port())
+	for {
+		ann, err := discovery.Discover(ctx, 1500*time.Millisecond)
+		if err == nil && ann != nil {
+			cfg.Master = strings.TrimRight(ann.URL, "/")
+			if cfg.Token == "" {
+				cfg.Token = ann.Token
+			}
+			name := ann.Name
+			if name == "" {
+				name = cfg.Master
+			}
+			cfg.Logf("自动发现 master: %s（%s，v%s）", cfg.Master, name, ann.Version)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cfg.Logf("暂未发现 master（%v），2 秒后重试…", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func sameMasterURL(a, b string) bool {
+	norm := func(s string) string {
+		s = strings.TrimRight(strings.TrimSpace(s), "/")
+		if s != "" && !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+			s = "http://" + s
+		}
+		return s
+	}
+	na, nb := norm(a), norm(b)
+	if na == nb {
+		return true
+	}
+	ua, ea := url.Parse(na)
+	ub, eb := url.Parse(nb)
+	if ea != nil || eb != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host) &&
+		strings.TrimRight(ua.Path, "/") == strings.TrimRight(ub.Path, "/")
 }
 
 func (a *agent) logf(format string, args ...any) { a.cfg.Logf(format, args...) }

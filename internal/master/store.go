@@ -38,6 +38,7 @@ var ErrNotFound = errors.New("not found")
 type Store struct {
 	mu        sync.Mutex
 	nodes     map[string]*proto.Node
+	slotLimit map[string]int // nodeID -> max concurrent tasks (dashboard-enabled slots)
 	jobs      map[string]*proto.Job
 	tasks     map[string]*proto.Task
 	bundles   map[string]int64
@@ -55,12 +56,13 @@ func NewStore(dataDir string) (*Store, error) {
 		}
 	}
 	return &Store{
-		nodes:   map[string]*proto.Node{},
-		jobs:    map[string]*proto.Job{},
-		tasks:   map[string]*proto.Task{},
-		bundles: map[string]int64{},
-		notify:  make(chan struct{}),
-		dataDir: dataDir,
+		nodes:     map[string]*proto.Node{},
+		slotLimit: map[string]int{},
+		jobs:      map[string]*proto.Job{},
+		tasks:     map[string]*proto.Task{},
+		bundles:   map[string]int64{},
+		notify:    make(chan struct{}),
+		dataDir:   dataDir,
 	}, nil
 }
 
@@ -210,6 +212,49 @@ func (s *Store) Heartbeat(hb proto.Heartbeat) bool {
 	return true
 }
 
+// GetNode returns a copy of a registered node.
+func (s *Store) GetNode(id string) (proto.Node, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok {
+		return proto.Node{}, false
+	}
+	return *n, true
+}
+
+// SetSlotLimit caps how many tasks may run concurrently on a node. A negative
+// limit removes the cap. Limits survive re-registration/heartbeats so the
+// dashboard checkbox selection is authoritative until changed again.
+func (s *Store) SetSlotLimit(nodeID string, limit int) {
+	if nodeID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit < 0 {
+		delete(s.slotLimit, nodeID)
+	} else {
+		s.slotLimit[nodeID] = limit
+	}
+	s.broadcastLocked()
+}
+
+// effectiveSlotsLocked returns the node's enabled concurrency slots. Caller holds mu.
+func (s *Store) effectiveSlotsLocked(n *proto.Node) int {
+	if n == nil {
+		return 0
+	}
+	eff := n.Slots
+	if lim, ok := s.slotLimit[n.ID]; ok && lim < eff {
+		eff = lim
+	}
+	if eff < 0 {
+		eff = 0
+	}
+	return eff
+}
+
 // --- tasks & jobs ---------------------------------------------------------
 
 // CreateJob enqueues a batch of tasks. Returns the job id and task ids.
@@ -291,7 +336,7 @@ func (s *Store) Pull(nodeID string) *proto.Task {
 			best = t
 		}
 	}
-	if best == nil || running >= n.Slots {
+	if best == nil || running >= s.effectiveSlotsLocked(n) {
 		return nil
 	}
 	best.Status = proto.StatusRunning
@@ -548,7 +593,9 @@ func (s *Store) State() proto.StateView {
 
 	nodes := make([]proto.Node, 0, len(s.nodes))
 	for _, n := range s.nodes {
-		nodes = append(nodes, *n)
+		cp := *n
+		cp.Slots = s.effectiveSlotsLocked(n)
+		nodes = append(nodes, cp)
 	}
 	sort.Slice(nodes, func(i, j int) bool {
 		if nodes[i].Name != nodes[j].Name {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +53,7 @@ type Server struct {
 	logf           func(string, ...any)
 	srv            *http.Server
 	local          *localCtrl
+	logs           *logBuffer
 	elect          *election
 	proxyTransport *http.Transport
 }
@@ -79,10 +81,18 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), logf: cfg.Logf,
+	baseLogf := cfg.Logf
+	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(),
+		logs:           newLogBuffer(2000),
 		proxyTransport: &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: 60 * time.Second}}
+	// Tee every master / embedded-agent log line into the in-memory ring so the
+	// dashboard log panel can show and clear it.
+	s.logf = func(format string, args ...any) {
+		s.logs.add(fmt.Sprintf(format, args...))
+		baseLogf(format, args...)
+	}
 	if cfg.Worker {
-		s.local = newLocalCtrl(cfg.DataDir, cfg.WorkDir, cfg.Slots, st, cfg.Logf)
+		s.local = newLocalCtrl(cfg.DataDir, cfg.WorkDir, cfg.Slots, st, s.logf)
 	}
 	s.routes()
 	return s, nil
@@ -96,6 +106,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /{$}", s.handleIndex)
 	m.HandleFunc("GET /api/health", s.handleHealth)
 	m.HandleFunc("GET /api/state", s.auth(s.handleStateRole))
+	m.HandleFunc("GET /api/logs", s.auth(s.cluster(s.handleLogs)))
+	m.HandleFunc("DELETE /api/logs", s.auth(s.cluster(s.handleLogsClear)))
 	m.HandleFunc("POST /api/local/resources", s.auth(s.handleLocalResources))
 	m.HandleFunc("POST /api/nodes/{id}/slots", s.auth(s.cluster(s.handleNodeSlots)))
 	m.HandleFunc("POST /api/nodes/{id}/env/install", s.auth(s.cluster(s.handleEnvInstall)))
@@ -361,6 +373,37 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// logDispatch records which node a task was handed out to.
+func (s *Server) logDispatch(t *proto.Task) {
+	label := strings.TrimSpace(t.Label)
+	if label == "" {
+		label = t.Cmd
+	}
+	label = strings.Join(strings.Fields(label), " ")
+	if r := []rune(label); len(r) > 70 {
+		label = string(r[:70]) + "…"
+	}
+	s.logf("任务发出: %s → 节点 %s  %s", t.ID, t.NodeName, label)
+}
+
+type logsResp struct {
+	Entries  []LogEntry `json:"entries"`
+	Seq      int64      `json:"seq"`
+	Gen      int64      `json:"gen"`
+	Capacity int        `json:"capacity"`
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	entries, seq, gen := s.logs.snapshot(after)
+	writeJSON(w, http.StatusOK, logsResp{Entries: entries, Seq: seq, Gen: gen, Capacity: s.logs.capacity()})
+}
+
+func (s *Server) handleLogsClear(w http.ResponseWriter, r *http.Request) {
+	s.logs.clear()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var n proto.Node
 	if err := readJSON(r, 1<<20, &n); err != nil {
@@ -427,6 +470,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if t := s.store.Pull(req.NodeID); t != nil {
+		s.logDispatch(t)
 		writeJSON(w, http.StatusOK, proto.PullResp{Task: t})
 		return
 	}
@@ -435,6 +479,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	for {
 		ch := s.store.notifyCh()
 		if t := s.store.Pull(req.NodeID); t != nil {
+			s.logDispatch(t)
 			writeJSON(w, http.StatusOK, proto.PullResp{Task: t})
 			return
 		}
@@ -465,7 +510,11 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Status != proto.StatusDone {
-		s.logf("任务结束: %s → %s (%dms) %s", id, res.Status, res.DurationMS, res.Error)
+		node := res.NodeID
+		if t, ok := s.store.GetTask(id); ok && t.NodeName != "" {
+			node = t.NodeName
+		}
+		s.logf("任务结束: %s → %s (%dms) 节点 %s  %s", id, res.Status, res.DurationMS, node, res.Error)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -201,8 +201,13 @@ func (s *Server) handleNodeSlots(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "limit 必须 >= 0")
 		return
 	}
-	s.store.SetSlotLimit(id, *req.Limit)
-	s.logf("节点 %s 算力槽位上限已更新为 %d", id, *req.Limit)
+	if s.store.SetSlotLimit(id, *req.Limit) {
+		name := id
+		if n, ok := s.store.GetNode(id); ok && n.Name != "" {
+			name = n.Name
+		}
+		s.logf("节点 %s 算力槽位上限已更新为 %d（%s）", name, *req.Limit, id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": id, "limit": *req.Limit})
 }
 

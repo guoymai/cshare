@@ -278,19 +278,27 @@ func (s *Store) GetNode(id string) (proto.Node, bool) {
 
 // SetSlotLimit caps how many tasks may run concurrently on a node. A negative
 // limit removes the cap. Limits survive re-registration/heartbeats so the
-// dashboard checkbox selection is authoritative until changed again.
-func (s *Store) SetSlotLimit(nodeID string, limit int) {
+// dashboard checkbox selection is authoritative until changed again. It
+// reports whether the effective limit actually changed.
+func (s *Store) SetSlotLimit(nodeID string, limit int) bool {
 	if nodeID == "" {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if limit < 0 {
+		if _, ok := s.slotLimit[nodeID]; !ok {
+			return false
+		}
 		delete(s.slotLimit, nodeID)
 	} else {
+		if old, ok := s.slotLimit[nodeID]; ok && old == limit {
+			return false
+		}
 		s.slotLimit[nodeID] = limit
 	}
 	s.broadcastLocked()
+	return true
 }
 
 // effectiveSlotsLocked returns the node's enabled concurrency slots. Caller holds mu.

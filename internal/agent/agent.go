@@ -350,7 +350,7 @@ func (a *agent) executeTask(ctx context.Context, task *proto.Task) {
 		a.reportResult(ctx, task.ID, proto.TaskResult{
 			NodeID: a.nodeID, Status: proto.StatusFailed, ExitCode: -1, Error: msg,
 		})
-		a.logf("✘ 失败 %s: %s", task.ID, msg)
+		a.logf("✘ 失败 %s  节点 %s: %s", task.ID, a.cfg.Name, msg)
 	}
 
 	// Resolve code bundle; every task then works in its own writable copy
@@ -469,9 +469,9 @@ func (a *agent) executeTask(ctx context.Context, task *proto.Task) {
 
 	a.reportResult(ctx, task.ID, res)
 	if status == proto.StatusDone {
-		a.logf("✔ 完成 %s (%s, exit 0)  [%s]", task.ID, fmtDurMS(dur), truncateOneLine(label, 60))
+		a.logf("✔ 完成 %s (%s, exit 0)  节点 %s  [%s]", task.ID, fmtDurMS(dur), a.cfg.Name, truncateOneLine(label, 60))
 	} else {
-		a.logf("✘ %s %s (%s, exit %d)  %s", status, task.ID, fmtDurMS(dur), exitCode, truncateOneLine(firstLine(res.Stderr), 120))
+		a.logf("✘ %s %s (%s, exit %d)  节点 %s  %s", status, task.ID, fmtDurMS(dur), exitCode, a.cfg.Name, truncateOneLine(firstLine(res.Stderr), 120))
 	}
 }
 

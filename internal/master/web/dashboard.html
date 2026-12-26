@@ -470,6 +470,12 @@
     if (t.finished_at && t.started_at) return fmtDur(t.finished_at - t.started_at);
     return '—';
   }
+  function jobDur(j, now) {
+    if (!j.created_at) return '';
+    if (j.status === 'running') return '已用 ' + fmtDur(now - j.created_at);
+    if (j.finished_at && j.finished_at >= j.created_at) return '耗时 ' + fmtDur(j.finished_at - j.created_at);
+    return '';
+  }
   function statusEl(st) {
     return '<span class="status s-' + esc(st) + '">' + (STATUS[st] || esc(st)) + '</span>';
   }
@@ -849,7 +855,7 @@
             statusEl(st) +
             '<span>' + (j.done || 0) + ' / ' + (j.total || 0) + ' 完成' + ((j.failed || 0) ? ' · ' + j.failed + ' 失败' : '') + '</span>' +
             (j.submitted_by ? '<span class="jfrom" title="发起者 ' + esc(j.submitted_by) + '">发起 ' + esc(j.submitted_by) + '</span>' : '') +
-            '<span class="right">' + fmtAgo(now - (j.finished_at || j.created_at || now)) + '</span>' +
+            '<span class="right" title="创建于 ' + (j.created_at ? fmtClock(j.created_at) : '—') + (j.finished_at ? '，结束于 ' + fmtClock(j.finished_at) : '') + '">' + jobDur(j, now) + (j.finished_at ? ' · ' + fmtAgo(now - j.finished_at) : '') + '</span>' +
           '</div>' +
         '</div>'
       );

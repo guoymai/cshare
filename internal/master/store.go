@@ -56,6 +56,7 @@ type Store struct {
 	seq        int64
 	notify     chan struct{}
 	dataDir    string
+	selfNodeID string // this master's own worker node (leader upgrades itself last)
 }
 
 // NewStore creates a store and its on-disk directories.

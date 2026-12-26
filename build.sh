@@ -7,7 +7,7 @@ GO=${GO:-go}
 mkdir -p dist
 export CGO_ENABLED=0
 
-VERSION=${CSHARE_VERSION:-0.8.2}
+VERSION=${CSHARE_VERSION:-0.8.3}
 COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then COMMIT="$COMMIT-dirty"; fi
 BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)

@@ -348,6 +348,28 @@ func (s *Store) logfUpgrade(format string, args ...any) {
 
 // upgradeHeartbeatLocked folds an agent's progress report into the stored
 // upgrade state and decides whether the command should be (re)sent. Caller holds mu.
+// selfUpgradeMaxWaitMS bounds how long the leader waits for other target
+// nodes before upgrading itself, so a vanished peer cannot block the leader.
+const selfUpgradeMaxWaitMS = 60_000
+
+// selfUpgradeReadyLocked reports whether the leader's own node may be told to
+// upgrade: all other nodes targeted in the same round are done or failed, or
+// the round has been waiting longer than selfUpgradeMaxWaitMS.
+func (s *Store) selfUpgradeReadyLocked(selfID string, cur *nodeUpgrade, now int64) bool {
+	if now-cur.RequestedAt >= selfUpgradeMaxWaitMS {
+		return true
+	}
+	for id, other := range s.upgrades {
+		if id == selfID || other.Cmd.Version != cur.Cmd.Version {
+			continue
+		}
+		if other.State != proto.UpgradeDone && other.State != proto.UpgradeFailed {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) upgradeHeartbeatLocked(n *proto.Node, hb proto.Heartbeat) *proto.UpgradeCmd {
 	st, ok := s.upgrades[n.ID]
 	if !ok {
@@ -377,6 +399,12 @@ func (s *Store) upgradeHeartbeatLocked(n *proto.Node, hb proto.Heartbeat) *proto
 		if st.State != proto.UpgradeDone {
 			s.markUpgradeDoneLocked(n, st)
 		}
+		return nil
+	}
+	// The leader's own node upgrades last: its restart empties the leader's
+	// in-memory upgrade table and may move leadership, so every other node in
+	// this round must have finished (or failed, or the wait timed out) first.
+	if n.ID == s.selfNodeID && st.State == proto.UpgradePending && !s.selfUpgradeReadyLocked(n.ID, st, now) {
 		return nil
 	}
 	switch st.State {

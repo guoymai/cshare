@@ -94,6 +94,7 @@ func New(cfg Config) (*Server, error) {
 	st.logf = s.logf
 	if cfg.Worker {
 		s.local = newLocalCtrl(cfg.DataDir, cfg.WorkDir, cfg.Slots, st, s.logf)
+		st.selfNodeID = s.local.nodeID
 	}
 	s.routes()
 	return s, nil

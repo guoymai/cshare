@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -87,24 +88,37 @@ func (c *client) doJSON(ctx context.Context, method, path string, in any, out an
 	return resp.StatusCode, nil
 }
 
-// getBytes downloads a raw body (bundles) with the given timeout.
-func (c *client) getBytes(ctx context.Context, path string, timeout time.Duration) ([]byte, error) {
+// getToFile streams a raw body to dst without buffering it in memory.
+func (c *client) getToFile(ctx context.Context, path string, timeout time.Duration, dst string) (int64, error) {
 	ctx2, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := c.newReq(ctx2, "GET", path, nil)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := readAllLimited(resp.Body, 4096)
-		return nil, &statusError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(b))}
+		return 0, &statusError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(b))}
 	}
-	return io.ReadAll(resp.Body)
+	f, err := os.Create(dst)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(f, resp.Body)
+	cerr := f.Close()
+	if err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+		return 0, err
+	}
+	return n, nil
 }
 
 func readAllLimited(r io.Reader, n int64) ([]byte, error) {

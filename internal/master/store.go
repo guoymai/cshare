@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,6 +34,9 @@ const (
 
 // ErrNotFound is returned when a job/task/bundle does not exist.
 var ErrNotFound = errors.New("not found")
+
+// ErrTooLarge is returned when an uploaded bundle/artifact exceeds its limit.
+var ErrTooLarge = errors.New("too large")
 
 // Store holds all cluster state in memory. Bundles and artifacts live on disk.
 type Store struct {
@@ -748,30 +752,51 @@ func (s *Store) State() proto.StateView {
 
 // --- bundles & artifacts ----------------------------------------------------
 
-// SaveBundle stores a tar.gz bundle and returns its content-addressed id.
-func (s *Store) SaveBundle(data []byte) (proto.BundleResp, error) {
-	if len(data) == 0 {
+// SaveBundleFromReader streams a tar.gz bundle to disk while hashing it, then
+// stores it under its content-addressed id. Nothing is buffered in memory.
+func (s *Store) SaveBundleFromReader(r io.Reader) (proto.BundleResp, error) {
+	dir := filepath.Join(s.dataDir, "bundles")
+	tmp, err := os.CreateTemp(dir, "bundle-*.tmp")
+	if err != nil {
+		return proto.BundleResp{}, err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(r, MaxBundleBytes+1))
+	if err != nil {
+		cleanup()
+		return proto.BundleResp{}, err
+	}
+	if n == 0 {
+		cleanup()
 		return proto.BundleResp{}, errors.New("empty bundle")
 	}
-	if len(data) > MaxBundleBytes {
-		return proto.BundleResp{}, fmt.Errorf("bundle too large: %d bytes (max %d)", len(data), MaxBundleBytes)
+	if n > MaxBundleBytes {
+		cleanup()
+		return proto.BundleResp{}, fmt.Errorf("%w: bundle exceeds %d bytes", ErrTooLarge, MaxBundleBytes)
 	}
-	sum := sha256.Sum256(data)
-	id := hex.EncodeToString(sum[:6])
-	p := filepath.Join(s.dataDir, "bundles", id+".tgz")
-	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
-		tmp := p + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o644); err != nil {
-			return proto.BundleResp{}, err
-		}
-		if err := os.Rename(tmp, p); err != nil {
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return proto.BundleResp{}, err
+	}
+	id := hex.EncodeToString(h.Sum(nil)[:6])
+	p := filepath.Join(dir, id+".tgz")
+	if _, err := os.Stat(p); err == nil {
+		_ = os.Remove(tmpName) // already stored (content-addressed)
+	} else {
+		if err := os.Rename(tmpName, p); err != nil {
+			_ = os.Remove(tmpName)
 			return proto.BundleResp{}, err
 		}
 	}
 	s.mu.Lock()
-	s.bundles[id] = int64(len(data))
+	s.bundles[id] = n
 	s.mu.Unlock()
-	return proto.BundleResp{ID: id, Size: int64(len(data))}, nil
+	return proto.BundleResp{ID: id, Size: n}, nil
 }
 
 // BundlePath validates and resolves a bundle id to a file path.
@@ -790,26 +815,53 @@ func (s *Store) artifactPath(taskID string) string {
 	return filepath.Join(s.dataDir, "artifacts", taskID+".zip")
 }
 
-// SaveArtifact stores the zip artifact body for a task.
-func (s *Store) SaveArtifact(taskID string, data []byte) error {
-	if len(data) > MaxArtifactBytes {
-		return fmt.Errorf("artifacts too large: %d bytes (max %d)", len(data), MaxArtifactBytes)
-	}
+// SaveArtifactReader streams a task's zip artifact body to disk, enforcing
+// MaxArtifactBytes without buffering it in memory. It returns the byte size.
+func (s *Store) SaveArtifactReader(taskID string, r io.Reader) (int64, error) {
 	s.mu.Lock()
-	t, ok := s.tasks[taskID]
+	_, ok := s.tasks[taskID]
 	if !ok {
 		s.mu.Unlock()
-		return ErrNotFound
+		return 0, ErrNotFound
 	}
-	t.ArtifactBytes = int64(len(data))
 	p := s.artifactPath(taskID)
 	s.mu.Unlock()
 
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
+	dir := filepath.Join(s.dataDir, "artifacts")
+	tmp, err := os.CreateTemp(dir, "artifact-*.tmp")
+	if err != nil {
+		return 0, err
 	}
-	return os.Rename(tmp, p)
+	tmpName := tmp.Name()
+	n, err := io.Copy(tmp, io.LimitReader(r, MaxArtifactBytes+1))
+	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return 0, err
+	}
+	if n > MaxArtifactBytes {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return 0, fmt.Errorf("%w: artifacts exceed %d bytes", ErrTooLarge, MaxArtifactBytes)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return 0, err
+	}
+	// On Windows os.Rename fails when the target exists; remove it first.
+	if _, err := os.Stat(p); err == nil {
+		_ = os.Remove(p)
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
+		return 0, err
+	}
+	s.mu.Lock()
+	if t, ok := s.tasks[taskID]; ok {
+		t.ArtifactBytes = n
+	}
+	s.mu.Unlock()
+	return n, nil
 }
 
 // ArtifactPath returns the on-disk path of a task's artifact zip.

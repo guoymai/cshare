@@ -534,21 +534,15 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleArtifactPut(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	data, err := io.ReadAll(io.LimitReader(r.Body, MaxArtifactBytes+1))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if len(data) > MaxArtifactBytes {
-		writeErr(w, http.StatusRequestEntityTooLarge, "artifacts too large")
-		return
-	}
-	if err := s.store.SaveArtifact(id, data); err != nil {
-		if errors.Is(err, ErrNotFound) {
+	if _, err := s.store.SaveArtifactReader(id, r.Body); err != nil {
+		switch {
+		case errors.Is(err, ErrNotFound):
 			writeErr(w, http.StatusNotFound, "task not found")
-			return
+		case errors.Is(err, ErrTooLarge):
+			writeErr(w, http.StatusRequestEntityTooLarge, "artifacts too large")
+		default:
+			writeErr(w, http.StatusInternalServerError, err.Error())
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -629,17 +623,12 @@ func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBundlePut(w http.ResponseWriter, r *http.Request) {
-	data, err := io.ReadAll(io.LimitReader(r.Body, MaxBundleBytes+1))
+	resp, err := s.store.SaveBundleFromReader(r.Body)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if len(data) > MaxBundleBytes {
-		writeErr(w, http.StatusRequestEntityTooLarge, "bundle too large")
-		return
-	}
-	resp, err := s.store.SaveBundle(data)
-	if err != nil {
+		if errors.Is(err, ErrTooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "bundle too large")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

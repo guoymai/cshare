@@ -3,7 +3,6 @@ package cli
 import (
 	"archive/tar"
 	"archive/zip"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -17,7 +16,9 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cshare/internal/hostname"
@@ -106,11 +107,12 @@ func CmdRun(ctx context.Context, args []string) error {
 	// Upload code bundle if requested.
 	bundleID := ""
 	if *syncDir != "" {
-		data, nfiles, err := packDir(*syncDir)
+		packPath, packSize, nfiles, err := packDir(*syncDir)
 		if err != nil {
 			return err
 		}
-		out, err := c.postBytes(ctx, "/api/bundles", data, "application/gzip", 5*time.Minute)
+		out, err := c.postFile(ctx, "/api/bundles", packPath, "application/gzip", 5*time.Minute)
+		_ = os.Remove(packPath)
 		if err != nil {
 			return err
 		}
@@ -119,7 +121,7 @@ func CmdRun(ctx context.Context, args []string) error {
 			return err
 		}
 		bundleID = br.ID
-		fmt.Printf("%s 代码包 %s（%d 个文件，压缩后 %s）\n", cyan("↑"), bold(br.ID), nfiles, humanBytes(len(data)))
+		fmt.Printf("%s 代码包 %s（%d 个文件，压缩后 %s）\n", cyan("↑"), bold(br.ID), nfiles, humanBytes(int(packSize)))
 	}
 
 	// Read items (fan-out mode).
@@ -190,6 +192,24 @@ func CmdRun(ctx context.Context, args []string) error {
 		return nil
 	}
 
+	// Artifacts are downloaded/extracted concurrently as tasks finish, so the
+	// transfer overlaps with the remaining computation instead of adding a
+	// serial tail after the last task.
+	var collector *artifactCollector
+	if *collect != "" {
+		var err error
+		collector, err = newArtifactCollector(ctx, c, *collect)
+		if err != nil {
+			return fmt.Errorf("收集产物失败: %w", err)
+		}
+	}
+	finishCollector := func() (int, int, error) {
+		if collector == nil {
+			return 0, 0, nil
+		}
+		return collector.finish()
+	}
+
 	seen := map[string]bool{}
 	tick := time.NewTicker(150 * time.Millisecond)
 	defer tick.Stop()
@@ -197,6 +217,7 @@ func CmdRun(ctx context.Context, args []string) error {
 	for {
 		var view proto.JobView
 		if err := c.doJSON(ctx, "GET", "/api/jobs/"+resp.JobID, nil, &view, 15*time.Second); err != nil {
+			_, _, _ = finishCollector()
 			if ctx.Err() != nil {
 				fmt.Printf("\n%s 已中断等待；任务仍在集群运行（%s）。查看: cshare jobs ，取消: cshare cancel %s\n", yellow("!"), resp.JobID, resp.JobID)
 				return nil
@@ -209,6 +230,9 @@ func CmdRun(ctx context.Context, args []string) error {
 				continue
 			}
 			seen[tk.ID] = true
+			if collector != nil {
+				collector.enqueue(tk)
+			}
 			if !*quiet {
 				printFinishedTask(tk)
 			}
@@ -230,6 +254,7 @@ func CmdRun(ctx context.Context, args []string) error {
 		}
 		select {
 		case <-ctx.Done():
+			_, _, _ = finishCollector()
 			fmt.Printf("\n%s 已中断等待；任务仍在集群运行（%s）。查看: cshare jobs ，取消: cshare cancel %s\n", yellow("!"), resp.JobID, resp.JobID)
 			return nil
 		case <-tick.C:
@@ -239,13 +264,13 @@ func CmdRun(ctx context.Context, args []string) error {
 	wall := time.Since(startWall)
 	done, failed := printSummary(&final, wall)
 
-	if *collect != "" && failed >= 0 {
-		files, bytes, err := collectArtifacts(ctx, c, final.Tasks, *collect)
+	if collector != nil {
+		files, bytes, err := finishCollector()
 		if err != nil {
 			return fmt.Errorf("收集产物失败: %w", err)
 		}
 		if files > 0 {
-			fmt.Printf("  %s   %d 个文件（%s）→ %s\n", bold("产物"), files, humanBytes(int(bytes)), *collect)
+			fmt.Printf("  %s   %d 个文件（%s）→ %s\n", bold("产物"), files, humanBytes(bytes), *collect)
 		}
 	}
 	if failed > 0 {
@@ -474,22 +499,33 @@ var bundleExcludes = map[string]bool{
 
 const maxBundleLocal = 500 << 20
 
-// packDir tars+gzips a directory (with excludes) for upload as a code bundle.
-func packDir(dir string) ([]byte, int, error) {
+// packDir tars+gzips a directory (with excludes) into a temp file on disk so
+// the archive is never held in memory, returning its path, size and file count.
+func packDir(dir string) (path string, size int64, files int, err error) {
 	root := filepath.Clean(dir)
 	st, err := os.Stat(root)
 	if err != nil {
-		return nil, 0, fmt.Errorf("--sync 目录不可用: %w", err)
+		return "", 0, 0, fmt.Errorf("--sync 目录不可用: %w", err)
 	}
 	if !st.IsDir() {
-		return nil, 0, fmt.Errorf("--sync 需要目录: %s", dir)
+		return "", 0, 0, fmt.Errorf("--sync 需要目录: %s", dir)
 	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	tmp, err := os.CreateTemp("", "cshare-bundle-*.tgz")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	path = tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(path)
+			path = ""
+		}
+	}()
+	gz := gzip.NewWriter(tmp)
 	tw := tar.NewWriter(gz)
-	files := 0
 	var total int64
-	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+	werr := filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
@@ -557,55 +593,242 @@ func packDir(dir string) ([]byte, int, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, 0, err
+	if werr != nil {
+		err = werr
+		return "", 0, 0, err
 	}
-	if err := tw.Close(); err != nil {
-		return nil, 0, err
+	if err = tw.Close(); err != nil {
+		return "", 0, 0, err
 	}
-	if err := gz.Close(); err != nil {
-		return nil, 0, err
+	if err = gz.Close(); err != nil {
+		return "", 0, 0, err
+	}
+	if err = tmp.Close(); err != nil {
+		return "", 0, 0, err
 	}
 	if files == 0 {
-		return nil, 0, fmt.Errorf("目录为空，没有可同步的文件: %s", dir)
+		err = fmt.Errorf("目录为空，没有可同步的文件: %s", dir)
+		return "", 0, 0, err
 	}
-	return buf.Bytes(), files, nil
+	fi, serr := os.Stat(path)
+	if serr != nil {
+		err = serr
+		return "", 0, 0, err
+	}
+	return path, fi.Size(), files, nil
 }
 
 // --- artifact collection -------------------------------------------------------
 
-func collectArtifacts(ctx context.Context, c *client, tasks []proto.Task, dest string) (int, int, error) {
+// artifactCollector downloads and unpacks task artifacts concurrently while
+// the job is still running: tasks are enqueued as soon as they reach a
+// terminal state, so network and disk work overlaps remaining computation.
+// Each download streams to a temp file and is unpacked into its own staging
+// directory; staging dirs are merged into dest in task order at the end.
+type artifactCollector struct {
+	ctx     context.Context
+	c       *client
+	destAbs string
+	work    string
+
+	mu       sync.Mutex
+	seen     map[string]bool
+	staging  map[string]string
+	order    []artifactJob
+	firstErr error
+	bytes    int64
+
+	queue    chan artifactJob
+	wg       sync.WaitGroup
+	closeOne sync.Once
+}
+
+type artifactJob struct {
+	idx    int
+	taskID string
+}
+
+func collectWorkerCount() int {
+	n := runtime.NumCPU()
+	if n < 4 {
+		n = 4
+	}
+	if n > 8 {
+		n = 8
+	}
+	return n
+}
+
+func newArtifactCollector(ctx context.Context, c *client, dest string) (*artifactCollector, error) {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	absDest, err := filepath.Abs(dest)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
-	totalFiles, totalBytes := 0, 0
-	for _, t := range tasks {
-		if t.ArtifactBytes <= 0 {
-			continue
-		}
-		data, err := c.getBytes(ctx, "/api/task/"+t.ID+"/artifact", 2*time.Minute)
-		if err != nil {
-			return totalFiles, totalBytes, fmt.Errorf("任务 %s 产物下载失败: %w", t.ID, err)
-		}
-		n, err := extractZipTo(data, absDest)
-		if err != nil {
-			return totalFiles, totalBytes, fmt.Errorf("任务 %s 产物解压失败: %w", t.ID, err)
-		}
-		totalFiles += n
-		totalBytes += len(data)
+	work, err := os.MkdirTemp(absDest, ".cshare-collect-*")
+	if err != nil {
+		return nil, err
 	}
-	return totalFiles, totalBytes, nil
+	ac := &artifactCollector{
+		ctx: ctx, c: c, destAbs: absDest, work: work,
+		seen: map[string]bool{}, staging: map[string]string{},
+		queue: make(chan artifactJob, 1024),
+	}
+	for i := 0; i < collectWorkerCount(); i++ {
+		ac.wg.Add(1)
+		go ac.worker()
+	}
+	return ac, nil
 }
 
-func extractZipTo(data []byte, absDest string) (int, error) {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+// enqueue schedules a terminal task's artifact for background collection.
+// Tasks without artifacts are ignored; enqueue is idempotent per task id.
+func (ac *artifactCollector) enqueue(t *proto.Task) {
+	if t == nil || t.ID == "" || t.ArtifactBytes <= 0 {
+		return
+	}
+	ac.mu.Lock()
+	if ac.seen[t.ID] {
+		ac.mu.Unlock()
+		return
+	}
+	ac.seen[t.ID] = true
+	job := artifactJob{idx: t.Index, taskID: t.ID}
+	ac.order = append(ac.order, job)
+	ac.mu.Unlock()
+	select {
+	case ac.queue <- job:
+	case <-ac.ctx.Done():
+	}
+}
+
+func (ac *artifactCollector) worker() {
+	defer ac.wg.Done()
+	for job := range ac.queue {
+		ac.mu.Lock()
+		skip := ac.firstErr != nil
+		ac.mu.Unlock()
+		if skip {
+			continue
+		}
+		if err := ac.collectOne(job); err != nil {
+			ac.mu.Lock()
+			if ac.firstErr == nil {
+				ac.firstErr = err
+			}
+			ac.mu.Unlock()
+		}
+	}
+}
+
+func (ac *artifactCollector) collectOne(job artifactJob) error {
+	zipPath := filepath.Join(ac.work, job.taskID+".zip")
+	n, err := ac.c.downloadToFile(ac.ctx, "/api/task/"+job.taskID+"/artifact", 2*time.Minute, zipPath)
+	if err != nil {
+		return fmt.Errorf("任务 %s 产物下载失败: %w", job.taskID, err)
+	}
+	defer os.Remove(zipPath)
+	stg := filepath.Join(ac.work, "out-"+job.taskID)
+	if err := os.MkdirAll(stg, 0o755); err != nil {
+		return fmt.Errorf("任务 %s 产物解压失败: %w", job.taskID, err)
+	}
+	if _, err := extractZipFileTo(zipPath, stg); err != nil {
+		return fmt.Errorf("任务 %s 产物解压失败: %w", job.taskID, err)
+	}
+	ac.mu.Lock()
+	ac.staging[job.taskID] = stg
+	ac.bytes += n
+	ac.mu.Unlock()
+	return nil
+}
+
+// finish stops accepting work, waits for in-flight downloads and merges the
+// staged files into dest. It is safe to call more than once.
+func (ac *artifactCollector) finish() (int, int, error) {
+	ac.closeOne.Do(func() { close(ac.queue) })
+	ac.wg.Wait()
+	defer os.RemoveAll(ac.work)
+
+	ac.mu.Lock()
+	err := ac.firstErr
+	staging := make(map[string]string, len(ac.staging))
+	for k, v := range ac.staging {
+		staging[k] = v
+	}
+	order := append([]artifactJob(nil), ac.order...)
+	totalBytes := ac.bytes
+	ac.mu.Unlock()
+	if err != nil {
+		return 0, 0, err
+	}
+	sort.SliceStable(order, func(i, j int) bool { return order[i].idx < order[j].idx })
+	files := 0
+	for _, job := range order {
+		stg := staging[job.taskID]
+		if stg == "" {
+			continue
+		}
+		n, merr := mergeStaging(stg, ac.destAbs)
+		if merr != nil {
+			return files, 0, fmt.Errorf("任务 %s 产物合并失败: %w", job.taskID, merr)
+		}
+		files += n
+	}
+	return files, int(totalBytes), nil
+}
+
+// mergeStaging moves all files from a staging dir into dest, preserving
+// relative paths. Both dirs are on the same filesystem so renames are cheap.
+func mergeStaging(stg, dest string) (int, error) {
+	n := 0
+	err := filepath.WalkDir(stg, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if p == stg {
+			return nil
+		}
+		rel, err := filepath.Rel(stg, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dest, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		_ = os.Remove(target) // Windows rename needs the target to not exist
+		if err := os.Rename(p, target); err != nil {
+			return err
+		}
+		n++
+		return nil
+	})
+	return n, err
+}
+
+func collectArtifacts(ctx context.Context, c *client, tasks []proto.Task, dest string) (int, int, error) {
+	ac, err := newArtifactCollector(ctx, c, dest)
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := range tasks {
+		ac.enqueue(&tasks[i])
+	}
+	return ac.finish()
+}
+
+// extractZipFileTo unpacks zipPath into dest (streaming each entry from disk).
+func extractZipFileTo(zipPath, dest string) (int, error) {
+	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return 0, err
 	}
+	defer zr.Close()
 	n := 0
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -616,8 +839,8 @@ func extractZipTo(data []byte, absDest string) (int, error) {
 		if name == "" || name == "." {
 			continue
 		}
-		target := filepath.Join(absDest, filepath.FromSlash(name))
-		rel, err := filepath.Rel(absDest, target)
+		target := filepath.Join(dest, filepath.FromSlash(name))
+		rel, err := filepath.Rel(dest, target)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}

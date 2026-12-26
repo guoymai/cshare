@@ -145,26 +145,71 @@ func (c *client) doJSON(ctx context.Context, method, path string, in any, out an
 	return nil
 }
 
-func (c *client) getBytes(ctx context.Context, path string, timeout time.Duration) ([]byte, error) {
+// downloadToFile streams a GET response body straight to dst on disk.
+func (c *client) downloadToFile(ctx context.Context, path string, timeout time.Duration, dst string) (int64, error) {
 	ctx2, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := c.newReq(ctx2, "GET", path, nil)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("连接 master 失败: %w", err)
+		return 0, fmt.Errorf("连接 master 失败: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	if resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return 0, &httpError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(b))}
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(f, resp.Body)
+	cerr := f.Close()
+	if err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+		return 0, err
+	}
+	return n, nil
+}
+
+// postFile uploads the file at path by streaming it (Content-Length set).
+func (c *client) postFile(ctx context.Context, path, filePath, contentType string, timeout time.Duration) ([]byte, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	ctx2, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := c.newReq(ctx2, "POST", path, f)
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = st.Size()
+	req.Header.Set("Content-Type", contentType)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("连接 master (%s) 失败: %w", c.base, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, &httpError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(data))}
+		return nil, &httpError{Code: resp.StatusCode, Msg: strings.TrimSpace(string(out))}
 	}
-	return data, nil
+	return out, nil
 }
 
 func (c *client) postBytes(ctx context.Context, path string, data []byte, contentType string, timeout time.Duration) ([]byte, error) {

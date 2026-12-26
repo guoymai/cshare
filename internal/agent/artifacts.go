@@ -3,7 +3,9 @@ package agent
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,14 +47,45 @@ func (b *limitedBuffer) String() string {
 	return s
 }
 
+// storedArtifactExts are file extensions whose content is already compressed;
+// zipping them with Deflate wastes CPU for no size win, so they are stored.
+var storedArtifactExts = map[string]bool{
+	".zip": true, ".gz": true, ".tgz": true, ".bz2": true, ".xz": true, ".zst": true,
+	".7z": true, ".rar": true, ".apk": true, ".jar": true, ".wasm": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".avif": true, ".heic": true,
+	".mp3": true, ".aac": true, ".ogg": true, ".opus": true, ".flac": true,
+	".mp4": true, ".mov": true, ".mkv": true, ".avi": true, ".webm": true,
+	".woff": true, ".woff2": true,
+}
+
 // packArtifacts collects files matching the glob patterns (relative to cwd,
-// directories are walked recursively) and packs them into a zip whose entry
-// names are relative to cwd.
-func packArtifacts(cwd string, patterns []string) ([]byte, []string, error) {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+// directories are walked recursively) and writes them into a zip stored at a
+// temp file under tmpDir. Files are streamed into the zip one by one (never
+// buffered whole in memory) and read back from disk by the uploader. It
+// returns the zip path (empty when nothing matched), the file list and the
+// zip size.
+func packArtifacts(cwd string, patterns []string, tmpDir string) (zipPath string, files []string, size int64, err error) {
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return "", nil, 0, err
+	}
+	f, err := os.CreateTemp(tmpDir, "artifacts-*.zip")
+	if err != nil {
+		return "", nil, 0, err
+	}
+	zipPath = f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(zipPath)
+	}
+
+	zw := zip.NewWriter(f)
+	// BestSpeed cuts node-side compression CPU; artifacts are transferred over
+	// LAN so shaving milliseconds here is more valuable than squeezing bytes.
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(out, flate.BestSpeed)
+	})
+
 	seen := map[string]bool{}
-	var files []string
 	var total int64
 
 	addFile := func(abs string) error {
@@ -75,21 +108,26 @@ func packArtifacts(cwd string, patterns []string) ([]byte, []string, error) {
 		if total > maxArtifactTotalBytes {
 			return fmt.Errorf("artifacts exceed %d MB", maxArtifactTotalBytes>>20)
 		}
-		data, err := os.ReadFile(abs)
+		src, err := os.Open(abs)
 		if err != nil {
 			return err
 		}
+		defer src.Close()
 		h, err := zip.FileInfoHeader(st)
 		if err != nil {
 			return err
 		}
 		h.Name = rel
-		h.Method = zip.Deflate
+		if storedArtifactExts[strings.ToLower(filepath.Ext(rel))] {
+			h.Method = zip.Store
+		} else {
+			h.Method = zip.Deflate
+		}
 		w, err := zw.CreateHeader(h)
 		if err != nil {
 			return err
 		}
-		if _, err := w.Write(data); err != nil {
+		if _, err := io.Copy(w, src); err != nil {
 			return err
 		}
 		seen[rel] = true
@@ -131,12 +169,14 @@ func packArtifacts(cwd string, patterns []string) ([]byte, []string, error) {
 			continue
 		}
 		if filepath.IsAbs(pat) || strings.HasPrefix(pat, "/") || strings.HasPrefix(pat, "\\") {
-			return nil, nil, fmt.Errorf("absolute artifact pattern not allowed: %s", pat)
+			cleanup()
+			return "", nil, 0, fmt.Errorf("absolute artifact pattern not allowed: %s", pat)
 		}
 		pat = filepath.FromSlash(pat)
 		matches, err := filepath.Glob(filepath.Join(cwd, pat))
 		if err != nil {
-			return nil, nil, fmt.Errorf("bad pattern %q: %w", pat, err)
+			cleanup()
+			return "", nil, 0, fmt.Errorf("bad pattern %q: %w", pat, err)
 		}
 		for _, m := range matches {
 			if !withinDir(cwd, m) {
@@ -148,21 +188,34 @@ func packArtifacts(cwd string, patterns []string) ([]byte, []string, error) {
 			}
 			if st.IsDir() {
 				if err := walkDir(m); err != nil {
-					return nil, nil, err
+					cleanup()
+					return "", nil, 0, err
 				}
 				continue
 			}
 			if err := addFile(m); err != nil {
-				return nil, nil, err
+				cleanup()
+				return "", nil, 0, err
 			}
 		}
 	}
 	if len(files) == 0 {
-		return nil, nil, nil
+		cleanup()
+		return "", nil, 0, nil
 	}
 	if err := zw.Close(); err != nil {
-		return nil, nil, err
+		cleanup()
+		return "", nil, 0, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(zipPath)
+		return "", nil, 0, err
+	}
+	st, err := os.Stat(zipPath)
+	if err != nil {
+		_ = os.Remove(zipPath)
+		return "", nil, 0, err
 	}
 	sort.Strings(files)
-	return buf.Bytes(), files, nil
+	return zipPath, files, st.Size(), nil
 }

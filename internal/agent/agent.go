@@ -2,7 +2,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -454,15 +453,19 @@ func (a *agent) executeTask(ctx context.Context, task *proto.Task) {
 	res.Stderr = errBuf.String()
 
 	if len(task.Artifacts) > 0 && status != proto.StatusTimeout {
-		zipData, files, aerr := packArtifacts(cwd, task.Artifacts)
+		tmpDir := filepath.Join(a.cfg.WorkDir, "tmp")
+		zipPath, files, zipSize, aerr := packArtifacts(cwd, task.Artifacts, tmpDir)
+		if zipPath != "" {
+			defer os.Remove(zipPath)
+		}
 		if aerr != nil {
 			appendErr(&res, "artifacts: "+aerr.Error())
 		} else if len(files) > 0 {
-			if uerr := a.uploadArtifact(ctx, task.ID, zipData); uerr != nil {
+			if uerr := a.uploadArtifact(ctx, task.ID, zipPath, zipSize); uerr != nil {
 				appendErr(&res, "artifact upload: "+uerr.Error())
 			} else {
 				res.Artifact = files
-				res.ArtifactBytes = int64(len(zipData))
+				res.ArtifactBytes = zipSize
 			}
 		}
 	}
@@ -518,13 +521,19 @@ func (a *agent) reportResult(ctx context.Context, taskID string, res proto.TaskR
 	a.logf("结果上报失败 %s: %v", taskID, lastErr)
 }
 
-func (a *agent) uploadArtifact(ctx context.Context, taskID string, data []byte) error {
-	ctx2, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	req, err := a.cli.newReq(ctx2, "POST", "/api/task/"+taskID+"/artifact", bytes.NewReader(data))
+func (a *agent) uploadArtifact(ctx context.Context, taskID, zipPath string, size int64) error {
+	f, err := os.Open(zipPath)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
+	ctx2, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	req, err := a.cli.newReq(ctx2, "POST", "/api/task/"+taskID+"/artifact", f)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/zip")
 	resp, err := a.cli.hc.Do(req)
 	if err != nil {

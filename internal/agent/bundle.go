@@ -2,7 +2,6 @@ package agent
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -61,16 +60,24 @@ func (b *bundleManager) ensure(ctx context.Context, id string) (string, error) {
 	if b.cli == nil {
 		return "", errors.New("no client configured for bundle download")
 	}
-	data, err := b.cli.getBytes(ctx, "/api/bundles/"+id, 10*time.Minute)
+	// Stream the archive to a temp file on disk instead of holding the whole
+	// bundle in memory, then extract straight from that file.
+	dlPath := filepath.Join(b.dir, ".dl-"+id+".tgz")
+	if _, err := b.cli.getToFile(ctx, "/api/bundles/"+id, 10*time.Minute, dlPath); err != nil {
+		return "", err
+	}
+	defer os.Remove(dlPath)
+	f, err := os.Open(dlPath)
 	if err != nil {
 		return "", err
 	}
+	defer f.Close()
 	tmp := dir + ".tmp"
 	_ = os.RemoveAll(tmp)
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return "", err
 	}
-	if err := extractTarGz(data, tmp); err != nil {
+	if err := extractTarGz(f, tmp); err != nil {
 		_ = os.RemoveAll(tmp)
 		return "", fmt.Errorf("extract bundle: %w", err)
 	}
@@ -119,8 +126,8 @@ func (b *bundleManager) prune(keepID string) {
 
 // extractTarGz extracts a .tgz into dest, rejecting path traversal and
 // symlinks pointing outside dest.
-func extractTarGz(data []byte, dest string) error {
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+func extractTarGz(r io.Reader, dest string) error {
+	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return err
 	}

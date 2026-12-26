@@ -417,7 +417,8 @@ cshare/
 │   └── installer/cshare.iss    Inno Setup 安装包脚本
 ├── build.sh                    交叉编译四个平台到 dist/
 ├── dist/                       已构建好的二进制
-└── README.md
+├── AGENTS.md                   面向 AI agent / 协作者的开发指南（产品意图、代码地图、构建发版约定、排障经验）
+└── README.md                   用户使用手册
 ```
 
 ```bash

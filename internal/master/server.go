@@ -91,6 +91,7 @@ func New(cfg Config) (*Server, error) {
 		s.logs.add(fmt.Sprintf(format, args...))
 		baseLogf(format, args...)
 	}
+	st.logf = s.logf
 	if cfg.Worker {
 		s.local = newLocalCtrl(cfg.DataDir, cfg.WorkDir, cfg.Slots, st, s.logf)
 	}
@@ -112,6 +113,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/nodes/{id}/slots", s.auth(s.cluster(s.handleNodeSlots)))
 	m.HandleFunc("POST /api/nodes/{id}/env/install", s.auth(s.cluster(s.handleEnvInstall)))
 
+	m.HandleFunc("PUT /api/upgrades/manifest", s.auth(s.cluster(s.handleUpgradeManifestPut)))
+	m.HandleFunc("GET /api/upgrades/latest", s.auth(s.cluster(s.handleUpgradeLatest)))
+	m.HandleFunc("PUT /api/upgrades/{version}/{os}/{arch}/bin", s.auth(s.cluster(s.handleUpgradeBinPut)))
+	m.HandleFunc("GET /api/upgrades/{version}/{os}/{arch}/bin", s.auth(s.cluster(s.handleUpgradeBinGet)))
+	m.HandleFunc("POST /api/upgrade/start", s.auth(s.cluster(s.handleUpgradeStart)))
+
 	// Everything below runs on the elected leader; followers reverse-proxy.
 	m.HandleFunc("POST /api/agent/register", s.auth(s.cluster(s.handleRegister)))
 	m.HandleFunc("POST /api/agent/heartbeat", s.auth(s.cluster(s.handleHeartbeat)))
@@ -130,9 +137,38 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/bundles/{id}", s.auth(s.cluster(s.handleBundleGet)))
 }
 
+// listenWithRetry binds the listen address, retrying briefly when the previous
+// process (self-upgrade restart) has not released the port yet.
+func listenWithRetry(ctx context.Context, addr string) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		return ln, nil
+	}
+	for i := 0; i < 40 && isAddrInUse(err); i++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+		ln, err = net.Listen("tcp", addr)
+		if err == nil {
+			return ln, nil
+		}
+	}
+	return nil, err
+}
+
+func isAddrInUse(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address already in use") || strings.Contains(msg, "only one usage of each socket address")
+}
+
 // Run listens and serves until ctx is canceled.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.cfg.Listen)
+	ln, err := listenWithRetry(ctx, s.cfg.Listen)
 	if err != nil {
 		return err
 	}
@@ -434,12 +470,12 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	installs, ok := s.store.Heartbeat(hb)
+	installs, upgrade, ok := s.store.Heartbeat(hb)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "unknown node; please re-register")
 		return
 	}
-	writeJSON(w, http.StatusOK, proto.HeartbeatResp{OK: true, Installs: installs})
+	writeJSON(w, http.StatusOK, proto.HeartbeatResp{OK: true, Installs: installs, Upgrade: upgrade})
 }
 
 // handleEnvInstall queues a toolchain installation for a node. The agent

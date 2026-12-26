@@ -1,0 +1,12 @@
+{
+  "version": "0.8.0",
+  "commit": "0e05355-dirty",
+  "build_time": "2026-12-26T16:12:11Z",
+  "files": [
+    {"os": "darwin", "arch": "amd64", "sha256": "bbcc6fad79d56e8b77b38c29eeea711787596a0bba01c7caadc45c9cb1e5ed14", "size": 9149696, "name": "cshare-darwin-amd64"},
+    {"os": "darwin", "arch": "arm64", "sha256": "8f859dbf09591c7bf92dc1bec0673bc7508e27c99026b34b8df6af08f0bd7734", "size": 8535682, "name": "cshare-darwin-arm64"},
+    {"os": "windows", "arch": "amd64", "sha256": "b161a10adb44020d51eb1b0a253662732304a268ecfa9e1ce7574807433fbd73", "size": 9169920, "name": "cshare-windows-amd64.exe"},
+    {"os": "linux", "arch": "amd64", "sha256": "92d674d73780c72d86764ce55d03acb8022a19b051bfee3daa3075d34bc57527", "size": 8855712, "name": "cshare-linux-amd64"},
+    {"os": "linux", "arch": "arm64", "sha256": "3aef656270ddf1702ddbf486f14fcaca3d81451be0eb3b984e3a9faf51e8bdff", "size": 8192160, "name": "cshare-linux-arm64"}
+  ]
+}

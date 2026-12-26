@@ -181,6 +181,31 @@ cshare run --env FOO=bar --env node@22 -- "echo $FOO && node -v"   # K=V 仍是�
 - 看板「环境管理」面板每个节点新增「便携环境」一行，显示已缓存版本、按需下载进度（%）与失败原因；状态随 `GET /api/state` 的 `nodes[].envs` 返回（`key` / `id` / `version` / `installed` / `installing` / `progress` / `error`）。
 - 依赖闭包提示：`node_modules` / Python 第三方包不随环境包分发——本地已有就随 `--sync .` 一起打包上传，或在任务里 `npm ci` / `pip install`（节点需能访问相应源）。
 
+### 0.8) 多平台自升级：`cshare upgrade`（升级后自动清理旧备份）
+
+新版本只需在一台机器上构建并发布一次，各平台节点（macOS arm64/amd64、Windows amd64、Linux amd64/arm64）会从 leader 拉取对应平台的二进制、校验 sha256、等当前任务跑完后原地替换并重启；升级成功重新接入集群后**自动删除旧版本备份（`.bak`）与临时文件**。
+
+```bash
+# 1) 构建（build.sh 会注入版本号/commit 到二进制，并生成 dist/manifest.json）
+./build.sh
+# 2) 发布 dist/ 到 leader 并升级全部在线节点（等节点完成后返回）
+cshare upgrade --from-dir dist
+# 只升级某台 / 某个池；只查看状态；只发布不下发
+cshare upgrade --node yms-Mac-mini
+cshare upgrade --pool windows-amd64 --from-dir dist
+cshare upgrade --check
+cshare upgrade --from-dir dist --publish-only
+```
+
+- 版本号来自 `build.sh` 的 `CSHARE_VERSION`（默认 `0.8.0`）与 git short commit / 构建时间；`cshare version` 可查看。`cshare upgrade` 会把 `dist/manifest.json`（版本 + 各平台 sha256）和二进制上传到 leader 的 `<data>/upgrades/<version>/` 缓存，节点只经 leader 在局域网内下载（`GET /api/upgrades/{version}/{os}/{arch}/bin`），无需各节点能访问外网。
+- 下发通过心跳进行（`HeartbeatResp.upgrade`，带版本/尝试号/sha256/相对 URL）；节点状态（`pending` / `downloading` / `verifying` / `waiting` / `applying` / `failed` / `done`）随 `GET /api/state` 的 `nodes[].upgrade` 返回，看板节点卡片显示当前版本、可升级按钮与升级进度；顶部 `upgrade` 字段为已发布版本与已缓存平台。
+- 节点收到升级指令后：下载到 `<workdir>/upgrade/cshare.new` → 校验 sha256 → 停止拉取新任务并等待运行中的任务结束 → 替换并重启。应用前写 `<workdir>/upgrade/pending.json` 升级标记，并在 `<workdir>/upgrade/cshare.bak` 保留旧版本（Windows 为 exe 旁的 `.bak`）。
+- **平台差异**：macOS / Linux 用原子 rename 替换并 `syscall.Exec` 原地重启（PID 不变，菜单栏应用无感；若二进制在 `.app` 包内会自动 `codesign --force --deep --sign -` 重签）。Windows 把运行中的 exe 改名为 `.bak` 后换上新的：在管理面板（`CSHARE_PANEL=1`）下写入 `<exe>.upgrade` 标记由面板自动重启服务；独立运行则拉起新进程后退出旧进程。
+- **失败处理**：sha256 不匹配、下载失败等会记为 `failed` 并显示原因，重新执行 `cshare upgrade`（或看板点「重试」）会以新的尝试号重发；已是最新版本的节点自动跳过，`--force` 可强制重装。
+- **旧备份清理**：新进程启动并成功注册到 leader 后，读取升级记录确认当前版本等于目标版本，即删除旧版本备份、下载临时文件与升级标记并记录日志；删除失败（如旧进程尚未完全退出）会重试，仍失败则留到下次启动再试。
+- 注意：**首次**从还不认识升级协议的旧版本升级时，需要先手工替换一次（或走一次性任务），之后即可全自动升级；leader 重启（包括自升级）会丢失内存中的任务队列/批次历史（既有行为），升级完成后由所有节点重新注册恢复。
+- 测试：`internal/master/upgrade_test.go`（发布/校验/下发/失败重试/完成）、`internal/agent/upgrade_test.go`（成功后清理 bak、版本不符保留、过期尝试号忽略）。
+
 ### 1) 通用任务：`cshare run`
 
 ```bash
@@ -275,7 +300,7 @@ cshare cancel <job-id>        # 取消该批次里还在排队的子任务（运
 
 日志：看板「日志」面板实时显示 master 与任务日志（任务发出/结束与节点上的完成/失败行都带节点名，如 `任务发出: t-xxx → 节点 yms-Mac-mini`），保留最近 2000 条在内存环形缓冲中，每 1.5s 增量刷新（`GET /api/logs?after=<seq>`），右上角「清空」调用 `DELETE /api/logs` 清空记录（同时通知其他已打开的看板）；清空只针对看板记录，不截断磁盘上的 `app.log` / `master.log`。follower 的看板会代理到 leader 查看集群日志。
 
-任务列表固定高度（约 10 行）内部滚动、表头吸顶；「发起」列与任务详情显示提交者。任务批次卡片右侧显示耗时（运行中为「已用 xx」，结束后为「耗时 xx · Ns 前」，悬停可看创建/结束时刻）。`cshare run` 会自动带上 `user@host`（`POST /api/jobs` 的 `submitted_by`，如 `ymguo@yms-Mac-mini`），旧版客户端未带时回退为请求来源 IP；任务批次卡片、日志（`新任务 ... 发起=...`）同样记录。
+任务列表固定高度（约 10 行）内部滚动、表头吸顶；「发起」列与任务详情显示提交者。任务批次卡片右侧显示耗时（运行中为「已用 xx」，结束后为「耗时 xx · Ns 前」，悬停可看创建/结束时刻）。节点卡片显示版本号；有已发布升级包时，落后节点显示「可升级 → vX」与「升级」按钮，升级过程中显示下载/校验/等待空闲/重启进度与失败原因。`cshare run` 会自动带上 `user@host`（`POST /api/jobs` 的 `submitted_by`，如 `ymguo@yms-Mac-mini`），旧版客户端未带时回退为请求来源 IP；任务批次卡片、日志（`新任务 ... 发起=...`）同样记录。
 
 ### 7) 任务状态与退出码
 

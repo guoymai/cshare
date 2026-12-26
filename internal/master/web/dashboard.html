@@ -189,6 +189,13 @@
   button.tc:disabled{opacity:.7; cursor:progress}
   .tc .spin{width:9px; height:9px; border-radius:50%; border:1.5px solid rgba(251,191,36,.35); border-top-color:var(--amber); animation:spin .8s linear infinite; flex:none}
   @keyframes spin{to{transform:rotate(360deg)}}
+  .nup{display:flex; align-items:center; gap:8px; margin-top:8px; padding-top:8px; border-top:1px dashed var(--line); font-size:11.5px; color:var(--amber)}
+  .nup .spin{width:9px; height:9px; border-radius:50%; border:1.5px solid rgba(34,211,238,.3); border-top-color:var(--cyan); animation:spin .8s linear infinite; flex:none}
+  .nup.up-busy{color:var(--cyan)}
+  .nup.up-fail{color:#fca5a5}
+  .nup .up-btn{margin-left:auto; font-size:11px; padding:2px 10px; border-radius:999px; cursor:pointer; font-family:var(--sans); color:var(--amber); border:1px solid rgba(251,191,36,.4); background:rgba(251,191,36,.08)}
+  .nup .up-btn:hover:not(:disabled){color:var(--text); border-color:rgba(251,191,36,.75)}
+  .nup .up-btn:disabled{opacity:.5; cursor:progress}
 
   /* ---------- jobs ---------- */
   .jobs{display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:12px; margin-bottom:16px}
@@ -532,6 +539,9 @@
 
     const nodesHint = document.getElementById('nodesHint');
     nodesHint.textContent = (state.nodes || []).length ? (state.nodes.length + ' 台机器 · 池：' + Array.from(new Set(state.nodes.map(function (n) { return n.pool; }))).join(' / ')) : '';
+    if (state.upgrade && state.upgrade.version) {
+      nodesHint.textContent += ' · 已发布 v' + state.upgrade.version;
+    }
     const tasksHint = document.getElementById('tasksHint');
     tasksHint.textContent = '保留最近 ' + (state.tasks || []).length + ' 条 · 列表可滚动 · 点击行查看输出';
   }
@@ -550,8 +560,22 @@
     }).join('');
   }
 
+  function upgradeText(u) {
+    switch (u.state) {
+      case 'pending': return '等待节点接收升级指令';
+      case 'downloading': return '下载升级包中';
+      case 'verifying': return '校验升级包中';
+      case 'waiting': return '已下载并校验，等待当前任务结束';
+      case 'applying': return '正在替换二进制并重启';
+      case 'failed': return '升级失败: ' + (u.error || '未知错误');
+      case 'done': return '已升级';
+    }
+    return u.state || '';
+  }
+
   function renderNodes(nodes, now) {
     const el = document.getElementById('nodes');
+    const upTarget = (lastState && lastState.upgrade && lastState.upgrade.version) ? lastState.upgrade.version : '';
     if (!nodes.length) {
       el.innerHTML = '<div class="empty" style="grid-column:1/-1">还没有节点加入。在每台机器上启动 <span class="mono">cshare agent --master http://&lt;本机IP&gt;:7979</span> 后会自动出现在这里。</div>';
       return;
@@ -562,6 +586,22 @@
       const cpuCls = cpu >= 85 ? 'red' : cpu >= 60 ? 'amber' : 'green';
       const memPct = n.mem_total ? Math.min(100, Math.round((n.mem_used || 0) / n.mem_total * 100)) : 0;
       const running = Math.min(n.running || 0, n.slots || 0);
+      const ver = n.version || '';
+      const upg = n.upgrade || null;
+      let upLine = '';
+      if (upTarget && ver && ver !== upTarget) {
+        if (upg && upg.version === upTarget) {
+          const failed = upg.state === 'failed';
+          upLine = '<div class="nup ' + (failed ? 'up-fail' : 'up-busy') + '">' +
+            (failed ? '' : '<span class="spin"></span>') +
+            '<span>' + esc(upgradeText(upg)) + '</span>' +
+            (failed && online ? '<button class="up-btn" data-node="' + esc(n.id) + '" data-retry="1">重试</button>' : '') +
+            '</div>';
+        } else if (online) {
+          upLine = '<div class="nup"><span>可升级 → v' + esc(upTarget) + '</span>' +
+            '<button class="up-btn" data-node="' + esc(n.id) + '">升级</button></div>';
+        }
+      }
       let slots = '';
       if ((n.slots || 0) <= 32) {
         for (let i = 0; i < (n.slots || 0); i++) {
@@ -578,10 +618,11 @@
             '<span class="nname" title="' + esc(n.id) + '">' + esc(n.name) + '</span>' +
             '<span class="pill' + (online ? '' : ' off') + '">' + esc(n.pool) + '</span>' +
           '</div>' +
-          '<div class="nmeta mono">' + esc(n.os) + ' / ' + esc(n.arch) + ' · ' + (n.cores || 0) + ' 核' + (online ? '' : ' · 离线') + '</div>' +
+          '<div class="nmeta mono">' + esc(n.os) + ' / ' + esc(n.arch) + (ver ? ' · v' + esc(ver) : '') + ' · ' + (n.cores || 0) + ' 核' + (online ? '' : ' · 离线') + '</div>' +
           '<div class="nrow"><span class="lbl">槽位</span><div class="slots">' + slots + '</div><span class="num mono">' + (n.running || 0) + ' / ' + (n.slots || 0) + '</span></div>' +
           '<div class="nrow"><span class="lbl">CPU</span><div class="bar"><b class="' + cpuCls + '" style="width:' + cpu + '%"></b></div><span class="num mono">' + cpu + '%</span></div>' +
           '<div class="nrow"><span class="lbl">内存</span><div class="bar"><b class="violet" style="width:' + memPct + '%"></b></div><span class="num mono">' + fmtBytes(n.mem_used) + ' / ' + fmtBytes(n.mem_total) + '</span></div>' +
+          upLine +
           '<div class="nfoot">' +
             '<span>心跳 ' + fmtAgo(now - (n.last_seen || 0)) + '</span>' +
             '<span>' + (n.load1 ? 'load ' + Number(n.load1).toFixed(2) : '') + '</span>' +
@@ -668,6 +709,34 @@
     }).join('');
     hint.textContent = withTC.length + ' 个节点上报 · ' + missing + ' 项缺失' + (managed ? ' · ' + managed + ' 项由 cshare 配置' : '') + ' · 点击「安装」自动下载配置 · 任务可用 --env node@22 / python@3.12 / zig 自动拉取便携环境';
   }
+
+  document.getElementById('nodes').addEventListener('click', async function (ev) {
+    const btn = ev.target.closest('button.up-btn');
+    if (!btn || btn.disabled) return;
+    const nodeId = btn.dataset.node;
+    btn.disabled = true;
+    const orig = btn.textContent;
+    btn.textContent = '提交中…';
+    try {
+      const r = await fetch(api('/api/upgrade/start'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nodes: [nodeId], force: btn.dataset.retry === '1' })
+      });
+      if (!r.ok) throw new Error((await r.text()).trim());
+      const data = await r.json();
+      if (data.skipped && data.skipped.length) {
+        showBanner('未升级：' + data.skipped.map(function (s) { return s.name + '（' + s.reason + '）'; }).join('；'));
+      } else {
+        showBanner('');
+      }
+      refresh();
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = orig;
+      showBanner('提交升级失败：' + (e && e.message ? e.message : e));
+    }
+  });
 
   document.getElementById('envCards').addEventListener('click', async function (ev) {
     const btn = ev.target.closest('button.tc.install');

@@ -3,7 +3,24 @@ package proto
 
 import "time"
 
-const Version = "0.1.0"
+// Version is the cshare build version. These are vars (not consts) so release
+// builds can stamp them via -ldflags "-X cshare/internal/proto.Version=...".
+var (
+	Version   = "0.8.0"
+	Commit    = ""
+	BuildTime = ""
+)
+
+// Upgrade states reported by agents (and derived states kept by the master).
+const (
+	UpgradePending     = "pending"     // known to the master, waiting for the agent to pick it up
+	UpgradeDownloading = "downloading" // agent is downloading the new binary
+	UpgradeVerifying   = "verifying"   // agent is verifying the sha256
+	UpgradeWaiting     = "waiting"     // downloaded; waiting for running tasks to finish
+	UpgradeApplying    = "applying"    // replacing the binary and restarting
+	UpgradeDone        = "done"        // node reports the new version
+	UpgradeFailed      = "failed"
+)
 
 // Task status values.
 const (
@@ -56,45 +73,48 @@ type EnvInfo struct {
 
 // Node describes one agent machine.
 type Node struct {
-	ID         string      `json:"id"`
-	Name       string      `json:"name"`
-	OS         string      `json:"os"`   // runtime.GOOS: darwin / windows / linux
-	Arch       string      `json:"arch"` // runtime.GOARCH: amd64 / arm64
-	Pool       string      `json:"pool"` // default "<os>-<arch>"
-	Hostname   string      `json:"hostname"`
-	Cores      int         `json:"cores"`
-	Slots      int         `json:"slots"`
-	Running    int         `json:"running"`
-	CPUUsage   float64     `json:"cpu_usage"` // 0..100, whole machine
-	Load1      float64     `json:"load1"`     // load average (unix only)
-	MemTotal   uint64      `json:"mem_total"`
-	MemUsed    uint64      `json:"mem_used"`
-	WorkDir    string      `json:"workdir"`
-	Version    string      `json:"version"`
-	FirstSeen  int64       `json:"first_seen"`
-	LastSeen   int64       `json:"last_seen"`
-	Toolchains []Toolchain `json:"toolchains,omitempty"`
-	Envs       []EnvInfo   `json:"envs,omitempty"`        // portable environment packages cached on the node
-	EnvPending []string    `json:"env_pending,omitempty"` // install requests waiting for the node
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	OS         string         `json:"os"`   // runtime.GOOS: darwin / windows / linux
+	Arch       string         `json:"arch"` // runtime.GOARCH: amd64 / arm64
+	Pool       string         `json:"pool"` // default "<os>-<arch>"
+	Hostname   string         `json:"hostname"`
+	Cores      int            `json:"cores"`
+	Slots      int            `json:"slots"`
+	Running    int            `json:"running"`
+	CPUUsage   float64        `json:"cpu_usage"` // 0..100, whole machine
+	Load1      float64        `json:"load1"`     // load average (unix only)
+	MemTotal   uint64         `json:"mem_total"`
+	MemUsed    uint64         `json:"mem_used"`
+	WorkDir    string         `json:"workdir"`
+	Version    string         `json:"version"`
+	FirstSeen  int64          `json:"first_seen"`
+	LastSeen   int64          `json:"last_seen"`
+	Toolchains []Toolchain    `json:"toolchains,omitempty"`
+	Envs       []EnvInfo      `json:"envs,omitempty"`        // portable environment packages cached on the node
+	EnvPending []string       `json:"env_pending,omitempty"` // install requests waiting for the node
+	Upgrade    *UpgradeStatus `json:"upgrade,omitempty"`     // current/last self-upgrade progress (master view)
 }
 
 // Heartbeat is posted by agents every few seconds.
 type Heartbeat struct {
-	ID         string      `json:"id"`
-	Running    int         `json:"running"`
-	Slots      int         `json:"slots"`
-	CPUUsage   float64     `json:"cpu_usage"`
-	Load1      float64     `json:"load1"`
-	MemTotal   uint64      `json:"mem_total"`
-	MemUsed    uint64      `json:"mem_used"`
-	Toolchains []Toolchain `json:"toolchains,omitempty"`
-	Envs       []EnvInfo   `json:"envs,omitempty"`
+	ID         string         `json:"id"`
+	Running    int            `json:"running"`
+	Slots      int            `json:"slots"`
+	CPUUsage   float64        `json:"cpu_usage"`
+	Load1      float64        `json:"load1"`
+	MemTotal   uint64         `json:"mem_total"`
+	MemUsed    uint64         `json:"mem_used"`
+	Toolchains []Toolchain    `json:"toolchains,omitempty"`
+	Envs       []EnvInfo      `json:"envs,omitempty"`
+	Upgrade    *UpgradeStatus `json:"upgrade,omitempty"` // self-upgrade progress reported by the agent
 }
 
 // HeartbeatResp is returned by POST /api/agent/heartbeat.
 type HeartbeatResp struct {
-	OK       bool     `json:"ok"`
-	Installs []string `json:"installs,omitempty"` // toolchain ids the node should install
+	OK       bool        `json:"ok"`
+	Installs []string    `json:"installs,omitempty"` // toolchain ids the node should install
+	Upgrade  *UpgradeCmd `json:"upgrade,omitempty"`  // self-upgrade request for this node
 }
 
 // TaskSpec is the user-facing task definition sent to the master.
@@ -235,6 +255,7 @@ type StateView struct {
 	Stats   Stats        `json:"stats"`
 	Local   *LocalView   `json:"local,omitempty"`
 	Cluster *ClusterView `json:"cluster,omitempty"`
+	Upgrade *UpgradeInfo `json:"upgrade,omitempty"`
 }
 
 // BundleResp is returned by POST /api/bundles.
@@ -257,4 +278,82 @@ type PullReq struct {
 // PullResp wraps a pulled task.
 type PullResp struct {
 	Task *Task `json:"task"`
+}
+
+// --- self-upgrade protocol ---------------------------------------------------
+
+// UpgradeCmd tells an agent to download and install a published build. The URL
+// is relative to the master base URL (the leader caches binaries for the LAN).
+type UpgradeCmd struct {
+	Version string `json:"version"`
+	Attempt int    `json:"attempt"` // increases on retries; older attempts are ignored
+	SHA256  string `json:"sha256"`
+	Size    int64  `json:"size,omitempty"`
+	URL     string `json:"url"`
+}
+
+// UpgradeStatus reports a node's self-upgrade progress.
+type UpgradeStatus struct {
+	Version  string `json:"version,omitempty"`
+	Attempt  int    `json:"attempt,omitempty"`
+	State    string `json:"state"`
+	Progress int    `json:"progress,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// UpgradeFile is one platform binary described by an upgrade manifest.
+type UpgradeFile struct {
+	OS     string `json:"os"`
+	Arch   string `json:"arch"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+	Name   string `json:"name,omitempty"` // file name in dist/ (informational)
+}
+
+// UpgradeManifest describes a published version and every platform binary
+// needed to upgrade the cluster to it.
+type UpgradeManifest struct {
+	Version   string        `json:"version"`
+	Commit    string        `json:"commit,omitempty"`
+	BuildTime string        `json:"build_time,omitempty"`
+	Files     []UpgradeFile `json:"files"`
+}
+
+// UpgradeInfo summarizes the upgrade published on the leader.
+type UpgradeInfo struct {
+	Version   string   `json:"version,omitempty"`
+	Commit    string   `json:"commit,omitempty"`
+	BuildTime string   `json:"build_time,omitempty"`
+	Binaries  []string `json:"binaries,omitempty"` // "os-arch" binaries cached on the leader
+}
+
+// UpgradeStartReq asks the leader to upgrade matching nodes. Empty Nodes and
+// Pool mean every online node.
+type UpgradeStartReq struct {
+	Version string   `json:"version,omitempty"`
+	Nodes   []string `json:"nodes,omitempty"` // node ids or names
+	Pool    string   `json:"pool,omitempty"`
+	Force   bool     `json:"force,omitempty"`
+}
+
+// UpgradeTarget is one node selected for upgrade.
+type UpgradeTarget struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+}
+
+// UpgradeSkip explains why a node was not selected.
+type UpgradeSkip struct {
+	NodeID string `json:"node_id,omitempty"`
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// UpgradeStartResp is returned by POST /api/upgrade/start.
+type UpgradeStartResp struct {
+	Version string          `json:"version"`
+	Targets []UpgradeTarget `json:"targets"`
+	Skipped []UpgradeSkip   `json:"skipped,omitempty"`
 }

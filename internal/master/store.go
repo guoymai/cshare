@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,9 @@ type Store struct {
 	nodes      map[string]*proto.Node
 	slotLimit  map[string]int             // nodeID -> max concurrent tasks (dashboard-enabled slots)
 	envPending map[string]map[string]bool // nodeID -> toolchain ids awaiting the agent
+	upgrade    *proto.UpgradeManifest     // currently published upgrade (nil = none)
+	upgrades   map[string]*nodeUpgrade    // nodeID -> self-upgrade progress
+	logf       func(format string, args ...any)
 	jobs       map[string]*proto.Job
 	tasks      map[string]*proto.Task
 	bundles    map[string]int64
@@ -55,21 +59,30 @@ type Store struct {
 
 // NewStore creates a store and its on-disk directories.
 func NewStore(dataDir string) (*Store, error) {
-	for _, d := range []string{filepath.Join(dataDir, "bundles"), filepath.Join(dataDir, "artifacts")} {
+	for _, d := range []string{filepath.Join(dataDir, "bundles"), filepath.Join(dataDir, "artifacts"), filepath.Join(dataDir, "upgrades")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
 		}
 	}
-	return &Store{
+	st := &Store{
 		nodes:      map[string]*proto.Node{},
 		slotLimit:  map[string]int{},
 		envPending: map[string]map[string]bool{},
+		upgrades:   map[string]*nodeUpgrade{},
 		jobs:       map[string]*proto.Job{},
 		tasks:      map[string]*proto.Task{},
 		bundles:    map[string]int64{},
 		notify:     make(chan struct{}),
 		dataDir:    dataDir,
-	}, nil
+	}
+	// A published upgrade manifest survives master restarts.
+	if data, err := os.ReadFile(filepath.Join(dataDir, "upgrades", "current.json")); err == nil {
+		var m proto.UpgradeManifest
+		if json.Unmarshal(data, &m) == nil && validateUpgradeManifest(&m) == nil {
+			st.upgrade = &m
+		}
+	}
+	return st, nil
 }
 
 func randID(prefix string, n int) string {
@@ -199,19 +212,24 @@ func (s *Store) RegisterNode(n proto.Node) proto.Node {
 	n.LastSeen = now
 	stored := n
 	s.nodes[n.ID] = &stored
+	// A node coming back with the target version has finished upgrading.
+	if st, ok := s.upgrades[n.ID]; ok && n.Version == st.Cmd.Version && st.State != proto.UpgradeDone {
+		s.markUpgradeDoneLocked(&stored, st)
+	}
 	s.broadcastLocked()
 	return stored
 }
 
 // Heartbeat updates live metrics for a node. It also returns the toolchains
 // this node has been asked to install (still pending), and clears pending
-// entries once the agent reports the install started or finished.
-func (s *Store) Heartbeat(hb proto.Heartbeat) (installs []string, ok bool) {
+// entries once the agent reports the install started or finished. upgrade is
+// the self-upgrade command the node should run, if any.
+func (s *Store) Heartbeat(hb proto.Heartbeat) (installs []string, upgrade *proto.UpgradeCmd, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, ok := s.nodes[hb.ID]
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	n.Running = hb.Running
 	if hb.Slots > 0 {
@@ -249,7 +267,8 @@ func (s *Store) Heartbeat(hb proto.Heartbeat) (installs []string, ok bool) {
 			sort.Strings(installs)
 		}
 	}
-	return installs, true
+	upgrade = s.upgradeHeartbeatLocked(n, hb)
+	return installs, upgrade, true
 }
 
 // QueueEnvInstall asks a node to install and configure a toolchain. The
@@ -669,6 +688,12 @@ func (s *Store) State() proto.StateView {
 		if len(n.Envs) > 0 {
 			cp.Envs = append([]proto.EnvInfo(nil), n.Envs...)
 		}
+		if st, ok := s.upgrades[n.ID]; ok {
+			cp.Upgrade = &proto.UpgradeStatus{
+				Version: st.Cmd.Version, Attempt: st.Cmd.Attempt,
+				State: st.State, Progress: st.Progress, Error: st.Error,
+			}
+		}
 		if pending := s.envPending[n.ID]; len(pending) > 0 {
 			cp.EnvPending = make([]string, 0, len(pending))
 			for id := range pending {
@@ -687,6 +712,7 @@ func (s *Store) State() proto.StateView {
 		return nodes[i].ID < nodes[j].ID
 	})
 	v.Nodes = nodes
+	v.Upgrade = s.upgradeInfoLocked()
 
 	jobs := make([]proto.Job, 0, len(s.jobs))
 	for _, j := range s.jobs {

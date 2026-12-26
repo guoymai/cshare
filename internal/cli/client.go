@@ -180,6 +180,15 @@ func (c *client) downloadToFile(ctx context.Context, path string, timeout time.D
 
 // postFile uploads the file at path by streaming it (Content-Length set).
 func (c *client) postFile(ctx context.Context, path, filePath, contentType string, timeout time.Duration) ([]byte, error) {
+	return c.sendFile(ctx, "POST", path, filePath, contentType, timeout)
+}
+
+// putFile streams a file with PUT (used to publish upgrade binaries).
+func (c *client) putFile(ctx context.Context, path, filePath, contentType string, timeout time.Duration) ([]byte, error) {
+	return c.sendFile(ctx, "PUT", path, filePath, contentType, timeout)
+}
+
+func (c *client) sendFile(ctx context.Context, method, path, filePath, contentType string, timeout time.Duration) ([]byte, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
@@ -191,7 +200,7 @@ func (c *client) postFile(ctx context.Context, path, filePath, contentType strin
 	}
 	ctx2, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := c.newReq(ctx2, "POST", path, f)
+	req, err := c.newReq(ctx2, method, path, f)
 	if err != nil {
 		return nil, err
 	}

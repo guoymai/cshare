@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +50,13 @@ type agent struct {
 	envs      *envManager
 	running   atomic.Int64
 	cpuPct    atomic.Uint64
+
+	// self-upgrade state (see upgrade.go)
+	upgrading atomic.Bool
+	upMu      sync.Mutex
+	upAttempt int
+	upStatus  *proto.UpgradeStatus
+	upOnce    sync.Once
 }
 
 // Run blocks until ctx is canceled.
@@ -222,7 +230,10 @@ func (a *agent) registerLoop(ctx context.Context) error {
 		var out proto.Node
 		_, err := a.cli.doJSON(ctx, "POST", "/api/agent/register", node, &out, 10*time.Second)
 		if err == nil {
-			a.logf("已接入 master %s：%s（%s，%d 核，%d 槽）", a.cfg.Master, a.cfg.Name, runtime.GOOS+"-"+runtime.GOARCH, a.cores, a.slots)
+			a.logf("已接入 master %s：%s（%s，%d 核，%d 槽）v%s", a.cfg.Master, a.cfg.Name, runtime.GOOS+"-"+runtime.GOARCH, a.cores, a.slots, proto.Version)
+			// A successful registration is the proof that a freshly upgraded
+			// binary works: remove the old binary backup and temp files.
+			a.upOnce.Do(func() { go a.cleanupAfterUpgrade() })
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -272,12 +283,16 @@ func (a *agent) metricsLoop(ctx context.Context) {
 				MemUsed:    used,
 				Toolchains: a.tc.snapshot(),
 				Envs:       a.envs.list(),
+				Upgrade:    a.currentUpgradeStatus(),
 			}
 			var hresp proto.HeartbeatResp
 			_, err := a.cli.doJSON(ctx, "POST", "/api/agent/heartbeat", hb, &hresp, 8*time.Second)
 			if err == nil {
 				for _, id := range hresp.Installs {
 					a.tc.enqueue(id)
+				}
+				if hresp.Upgrade != nil {
+					a.maybeStartUpgrade(ctx, *hresp.Upgrade)
 				}
 			}
 			if err != nil {
@@ -305,6 +320,16 @@ func (a *agent) worker(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// While an upgrade is downloading or waiting for an idle moment, stop
+		// pulling new tasks so the node can drain and restart quickly.
+		if a.upgrading.Load() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+			continue
 		}
 		task, err := a.pullOnce(ctx)
 		if err != nil {

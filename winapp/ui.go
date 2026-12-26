@@ -467,11 +467,15 @@ func (a *App) createWindow() error {
 	}
 
 	a.proc.onExit = func(code int, expected bool) {
-		if expected || a.quitting.Load() {
+		if a.quitting.Load() {
 			return
 		}
 		a.mw.Synchronize(func() {
-			a.exitMsg = fmt.Sprintf("服务进程已退出（退出码 %d），详情请查看「日志」", code)
+			if !expected {
+				a.exitMsg = fmt.Sprintf("服务进程已退出（退出码 %d），详情请查看「日志」", code)
+			} else if a.proc.Running() {
+				a.exitMsg = ""
+			}
 			a.updateHeader()
 			a.refreshAsync()
 		})

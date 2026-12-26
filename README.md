@@ -163,6 +163,24 @@ cshare run -- 'uname -a'      # 任意有空槽的节点执行，回显 stdout
 - 仅当机器上没有系统 C 编译器时才生成 `cc`/`gcc`/`clang` 别名，不会覆盖已有的 MSVC / Xcode / gcc 工具链；`zig` 命令始终可用。
 - 接口：`POST /api/nodes/{id}/env/install`，body `{"toolchain":"c"}`（仅支持可自动安装的工具链，当前为 `c`）。安装请求会一直排队直到该节点上线并接收；状态随 `GET /api/state` 的 `nodes[].toolchains` 与 `nodes[].env_pending` 返回。
 
+### 0.7) 便携环境包：`--env node@22`（节点零依赖）
+
+节点不需要预装 Node / Python / 编译器：任务用 `--env` 声明所需环境，**节点首次执行时自动下载对应平台的免安装包并缓存**（`<workdir>/envs/<id>-<version>/`），之后该任务及所有同环境任务直接复用，无需在每台机器上手工装环境。
+
+```bash
+cshare run --env node@22 -- "node -v && npm -v"
+cshare run --env python@3.12 -- "python3 -V && python3 -m pip --version"
+cshare run --env zig -- "zig version"
+cshare run --env FOO=bar --env node@22 -- "echo $FOO && node -v"   # K=V 仍是环境变量
+```
+
+- 支持 `node`（`--env node`、`@20`/`@22`/`@24`，默认 22.12.0，含 npm）、`python`（`@3.11`/`@3.12`/`@3.13`/`@3.14`，默认 3.12.16，python-build-standalone，含 pip/venv）、`zig`（自带 clang/libc，可当 `cc` 用）。
+- 平台 `darwin-arm64` / `darwin-amd64` / `linux-amd64` / `linux-arm64` / `windows-amd64` 各自拉取本平台包（Windows 自动选 `node.exe` / `python.exe` 布局）。
+- 下载源优先国内镜像（node：npmmirror 二进制镜像；python：npmmirror 的 `python-build-standalone`；zig：npmmirror npm 包），失败自动回退官方源（nodejs.org / GitHub / ziglang.org）。
+- 执行时 PATH 前置所声明环境包的 bin 目录，再是 cshare 的 `tools/bin`，最后是系统 PATH；环境下载不计入任务超时。若某节点无法下载（例如离线/防火墙），任务在该节点失败并给出原因，其他节点不受影响。
+- 看板「环境管理」面板每个节点新增「便携环境」一行，显示已缓存版本、按需下载进度（%）与失败原因；状态随 `GET /api/state` 的 `nodes[].envs` 返回（`key` / `id` / `version` / `installed` / `installing` / `progress` / `error`）。
+- 依赖闭包提示：`node_modules` / Python 第三方包不随环境包分发——本地已有就随 `--sync .` 一起打包上传，或在任务里 `npm ci` / `pip install`（节点需能访问相应源）。
+
 ### 1) 通用任务：`cshare run`
 
 ```bash
@@ -172,7 +190,7 @@ cshare run --pool darwin-arm64 -- 'make -j8'         # 只发给 Mac mini
 cshare run --timeout 30 -- 'sleep 100'               # 超时被杀，状态 timeout
 ```
 
-常用参数：`--master` `--token` `--pool` `--sync DIR` `--dir SUB` `--items FILE` `--artifact GLOB`（可重复）`--collect DIR` `--env K=V`（可重复）`--timeout 秒` `--name 批次名` `--label 任务名` `--wait=false` `--quiet`。
+常用参数：`--master` `--token` `--pool` `--sync DIR` `--dir SUB` `--items FILE` `--artifact GLOB`（可重复）`--collect DIR` `--env K=V`（环境变量）或 `--env node@22`（便携环境包，可重复）`--timeout 秒` `--name 批次名` `--label 任务名` `--wait=false` `--quiet`。
 环境变量 `CSHARE_MASTER` / `CSHARE_TOKEN` 可省掉每次都传 `--master/--token`。
 
 ### 2) 切片并行：`--items`

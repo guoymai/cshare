@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"cshare/internal/proto"
+	"cshare/internal/toolchain"
 )
 
 // CmdRun implements `cshare run`.
@@ -55,7 +56,7 @@ func CmdRun(ctx context.Context, args []string) error {
 	if cmdStr == "" {
 		return errors.New("缺少命令。用法: cshare run [选项] -- <命令>")
 	}
-	envMap, err := parseEnv(envs)
+	envMap, envPkgs, err := splitEnvFlags(envs)
 	if err != nil {
 		return err
 	}
@@ -125,7 +126,7 @@ func CmdRun(ctx context.Context, args []string) error {
 	specs := make([]proto.TaskSpec, 0, max(1, len(items)))
 	if single {
 		specs = append(specs, proto.TaskSpec{
-			Pool: *pool, Cmd: cmdStr, Dir: *dir, TimeoutSec: *timeout, Env: envMap,
+			Pool: *pool, Cmd: cmdStr, Dir: *dir, TimeoutSec: *timeout, Env: envMap, Pkgs: envPkgs,
 			BundleID: bundleID, Artifacts: artList, Label: *label,
 		})
 	} else {
@@ -139,7 +140,7 @@ func CmdRun(ctx context.Context, args []string) error {
 			}
 			lbl = truncate(lbl, 80)
 			specs = append(specs, proto.TaskSpec{
-				Pool: *pool, Cmd: line, Dir: *dir, TimeoutSec: *timeout, Env: envMap,
+				Pool: *pool, Cmd: line, Dir: *dir, TimeoutSec: *timeout, Env: envMap, Pkgs: envPkgs,
 				BundleID: bundleID, Artifacts: artList, Label: lbl,
 			})
 		}
@@ -155,7 +156,11 @@ func CmdRun(ctx context.Context, args []string) error {
 	if err := c.doJSON(ctx, "POST", "/api/jobs", req, &resp, 60*time.Second); err != nil {
 		return err
 	}
-	fmt.Printf("%s 已提交 %s「%s」 · %d 个子任务 · 池 %s\n", cyan("●"), bold(resp.JobID), shownName, len(resp.TaskIDs), *pool)
+	envNote := ""
+	if len(envPkgs) > 0 {
+		envNote = " · 环境 " + strings.Join(envPkgs, ", ")
+	}
+	fmt.Printf("%s 已提交 %s「%s」 · %d 个子任务 · 池 %s%s\n", cyan("●"), bold(resp.JobID), shownName, len(resp.TaskIDs), *pool, envNote)
 
 	if !*wait {
 		fmt.Println("已提交但不等待。查看: cshare status / cshare jobs ；取消: cshare cancel " + resp.JobID)
@@ -249,6 +254,8 @@ func printRunUsage() {
   --artifact GLOB     执行后回收工作目录中匹配的文件（可重复），配合 --collect 取回
   --collect DIR       把回收到的产物 zip 解压合并到本地 DIR
   --env K=V           附加环境变量（可重复）
+  --env node@22       便携环境包（节点自动下载缓存，无需预装）：node / python@3.12 / zig
+                      例: --env node@22 --env python@3.12 -- "node -v && python3 -V"
   --timeout SEC       单任务超时（默认 600）
   --name NAME         批次显示名
   --label LABEL       任务显示名
@@ -271,19 +278,25 @@ type multiFlag []string
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
-func parseEnv(kvs []string) (map[string]string, error) {
-	if len(kvs) == 0 {
-		return nil, nil
-	}
-	out := map[string]string{}
-	for _, kv := range kvs {
-		i := strings.IndexByte(kv, '=')
-		if i <= 0 {
-			return nil, fmt.Errorf("--env 格式应为 K=V，收到 %q", kv)
+// splitEnvFlags separates `--env` values into environment variables (K=V)
+// and portable environment packages (node@22 / python@3.12 / zig …).
+func splitEnvFlags(items []string) (map[string]string, []string, error) {
+	var vars map[string]string
+	var pkgs []string
+	for _, it := range items {
+		if i := strings.IndexByte(it, '='); i > 0 {
+			if vars == nil {
+				vars = map[string]string{}
+			}
+			vars[it[:i]] = it[i+1:]
+			continue
 		}
-		out[kv[:i]] = kv[i+1:]
+		if _, _, err := toolchain.ParseEnvSpec(it); err != nil {
+			return nil, nil, fmt.Errorf("--env %q: %w（环境变量请写成 K=V）", it, err)
+		}
+		pkgs = append(pkgs, strings.TrimSpace(it))
 	}
-	return out, nil
+	return vars, pkgs, nil
 }
 
 func countMatchingNodes(st proto.StateView, pool string) int {

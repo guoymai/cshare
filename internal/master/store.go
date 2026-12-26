@@ -186,6 +186,9 @@ func (s *Store) RegisterNode(n proto.Node) proto.Node {
 		if len(n.Toolchains) == 0 && len(old.Toolchains) > 0 {
 			n.Toolchains = old.Toolchains
 		}
+		if len(n.Envs) == 0 && len(old.Envs) > 0 {
+			n.Envs = old.Envs
+		}
 	} else {
 		n.FirstSeen = now
 	}
@@ -219,6 +222,9 @@ func (s *Store) Heartbeat(hb proto.Heartbeat) (installs []string, ok bool) {
 	n.LastSeen = proto.NowMS()
 	if len(hb.Toolchains) > 0 {
 		n.Toolchains = append([]proto.Toolchain(nil), hb.Toolchains...)
+	}
+	if hb.Envs != nil {
+		n.Envs = append([]proto.EnvInfo(nil), hb.Envs...)
 	}
 	pending := s.envPending[hb.ID]
 	if len(pending) > 0 {
@@ -644,6 +650,9 @@ func (s *Store) State() proto.StateView {
 		cp.Slots = s.effectiveSlotsLocked(n)
 		if len(n.Toolchains) > 0 {
 			cp.Toolchains = append([]proto.Toolchain(nil), n.Toolchains...)
+		}
+		if len(n.Envs) > 0 {
+			cp.Envs = append([]proto.EnvInfo(nil), n.Envs...)
 		}
 		if pending := s.envPending[n.ID]; len(pending) > 0 {
 			cp.EnvPending = make([]string, 0, len(pending))

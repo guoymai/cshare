@@ -182,6 +182,8 @@
   .tc.miss{color:var(--amber); border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.07)}
   .tc.err{color:#fca5a5; border-color:rgba(248,113,113,.45); background:rgba(248,113,113,.08)}
   .tc.no{color:var(--dim)}
+  .env-pkgs{display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:10px; padding-top:9px; border-top:1px dashed var(--line)}
+  .env-pkgs .elabel{font-size:11px; color:var(--dim); margin-right:2px}
   button.tc{cursor:pointer; font-family:var(--sans); transition:border-color .15s, color .15s}
   button.tc:hover:not(:disabled){color:var(--text); border-color:rgba(251,191,36,.65)}
   button.tc:disabled{opacity:.7; cursor:progress}
@@ -580,6 +582,20 @@
     return '<span class="tc no" title="该节点未安装 ' + esc(t.name) + '">✕ ' + esc(t.name) + '</span>';
   }
 
+  function envPkgChip(e) {
+    const label = esc(e.id) + ' <span class="tver">' + esc(shortVer(e.version)) + '</span>';
+    if (e.installed) {
+      return '<span class="tc ok" title="已缓存，任务带 --env ' + esc(e.id) + '@' + esc(e.version) + ' 时直接使用">' + label + '</span>';
+    }
+    if (e.installing) {
+      return '<span class="tc miss" title="任务按需下载安装中"><span class="spin"></span>' + esc(e.id) + ' ' + (e.progress || 0) + '%</span>';
+    }
+    if (e.error) {
+      return '<span class="tc err" title="' + esc(e.error) + '">✕ ' + esc(e.id) + '</span>';
+    }
+    return '<span class="tc no">' + esc(e.id) + '</span>';
+  }
+
   function renderEnv(nodes, now) {
     const el = document.getElementById('envCards');
     const hint = document.getElementById('envHint');
@@ -607,9 +623,12 @@
         '<div class="env-tcs">' + (hasTC
           ? n.toolchains.map(function (t) { return envChip(n, t); }).join('')
           : '<span class="tc no">未上报工具链 · 需升级该节点 cshare</span>') + '</div>' +
+        '<div class="env-pkgs"><span class="elabel">便携环境</span>' + (Array.isArray(n.envs) && n.envs.length
+          ? n.envs.map(envPkgChip).join('')
+          : '<span class="tc no" title="任务声明 --env node@22 / python@3.12 / zig 时，节点会自动下载并缓存">无 · 按需自动安装</span>') + '</div>' +
         '</article>';
     }).join('');
-    hint.textContent = withTC.length + ' 个节点上报 · ' + missing + ' 项缺失' + (managed ? ' · ' + managed + ' 项由 cshare 配置' : '') + ' · 点击「安装」自动下载配置';
+    hint.textContent = withTC.length + ' 个节点上报 · ' + missing + ' 项缺失' + (managed ? ' · ' + managed + ' 项由 cshare 配置' : '') + ' · 点击「安装」自动下载配置 · 任务可用 --env node@22 / python@3.12 / zig 自动拉取便携环境';
   }
 
   document.getElementById('envCards').addEventListener('click', async function (ev) {

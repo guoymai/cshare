@@ -47,6 +47,7 @@ type agent struct {
 	bundleDir string
 	bundles   *bundleManager
 	tc        *tcManager
+	envs      *envManager
 	running   atomic.Int64
 	cpuPct    atomic.Uint64
 }
@@ -114,6 +115,7 @@ func Run(ctx context.Context, cfg Config) error {
 		bundleDir: bundleDir,
 		bundles:   newBundleManager(bundleDir, newClient(cfg.Master, cfg.Token)),
 		tc:        newTCManager(cfg.WorkDir, cfg.Logf),
+		envs:      newEnvManager(cfg.WorkDir, cfg.Logf),
 	}
 	a.tc.refresh()
 
@@ -216,6 +218,7 @@ func (a *agent) registerLoop(ctx context.Context) error {
 			WorkDir:    a.cfg.WorkDir,
 			Version:    proto.Version,
 			Toolchains: a.tc.snapshot(),
+			Envs:       a.envs.list(),
 		}
 		var out proto.Node
 		_, err := a.cli.doJSON(ctx, "POST", "/api/agent/register", node, &out, 10*time.Second)
@@ -269,6 +272,7 @@ func (a *agent) metricsLoop(ctx context.Context) {
 				MemTotal:   total,
 				MemUsed:    used,
 				Toolchains: a.tc.snapshot(),
+				Envs:       a.envs.list(),
 			}
 			var hresp proto.HeartbeatResp
 			_, err := a.cli.doJSON(ctx, "POST", "/api/agent/heartbeat", hb, &hresp, 8*time.Second)
@@ -341,8 +345,6 @@ func (a *agent) executeTask(ctx context.Context, task *proto.Task) {
 	if tsec <= 0 {
 		tsec = 600
 	}
-	tctx, cancel := context.WithTimeout(ctx, time.Duration(tsec)*time.Second)
-	defer cancel()
 
 	fail := func(msg string) {
 		a.reportResult(ctx, task.ID, proto.TaskResult{
@@ -355,7 +357,9 @@ func (a *agent) executeTask(ctx context.Context, task *proto.Task) {
 	// (runs/<task-id>) so concurrent tasks never see each other's outputs.
 	src := ""
 	if task.BundleID != "" {
-		dir, err := a.bundles.ensure(tctx, task.BundleID)
+		bctx, bcancel := context.WithTimeout(ctx, 3*time.Minute)
+		dir, err := a.bundles.ensure(bctx, task.BundleID)
+		bcancel()
 		if err != nil {
 			fail("bundle " + task.BundleID + ": " + err.Error())
 			return
@@ -393,10 +397,22 @@ func (a *agent) executeTask(ctx context.Context, task *proto.Task) {
 		return
 	}
 
+	// Portable environments (node / python / zig) are installed on first use
+	// and cached under <workdir>/envs; downloading does not count against the
+	// task timeout.
+	prepend, perr := a.prepareEnvs(ctx, task)
+	if perr != nil {
+		fail(perr.Error())
+		return
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, time.Duration(tsec)*time.Second)
+	defer cancel()
+
 	shell, shellArgs := shellCommand(task.Cmd)
 	cmd := exec.CommandContext(tctx, shell, shellArgs...)
 	cmd.Dir = cwd
-	cmd.Env = buildEnv(cwd, root, a.tc.binDir, task, a.cfg.Name, a.slots)
+	cmd.Env = buildEnv(cwd, root, a.tc.binDir, prepend, task, a.cfg.Name, a.slots)
 	setProcAttr(cmd)
 	cmd.Cancel = func() error { return killTree(cmd) }
 	cmd.WaitDelay = 3 * time.Second
@@ -467,6 +483,20 @@ func appendErr(res *proto.TaskResult, msg string) {
 	}
 }
 
+// prepareEnvs ensures every portable environment requested by the task is
+// installed locally and returns the PATH directories to prepend.
+func (a *agent) prepareEnvs(ctx context.Context, task *proto.Task) ([]string, error) {
+	var dirs []string
+	for _, spec := range task.Pkgs {
+		ds, err := a.envs.ensure(ctx, spec)
+		if err != nil {
+			return nil, fmt.Errorf("便携环境 %s: %w", spec, err)
+		}
+		dirs = append(dirs, ds...)
+	}
+	return dirs, nil
+}
+
 func (a *agent) reportResult(ctx context.Context, taskID string, res proto.TaskResult) {
 	var lastErr error
 	for i := 0; i < 4; i++ {
@@ -517,10 +547,17 @@ func shellCommand(line string) (string, []string) {
 	return "/bin/sh", []string{"-c", line}
 }
 
-func buildEnv(cwd, bundleRoot, toolsBin string, task *proto.Task, nodeName string, slots int) []string {
+func buildEnv(cwd, bundleRoot, toolsBin string, prepend []string, task *proto.Task, nodeName string, slots int) []string {
 	env := os.Environ()
+	// cshare's toolchain shims go first, then portable env packages keep their
+	// requested priority (prepend[0] wins), then the machine's original PATH.
 	if toolsBin != "" {
 		env = prependPath(env, toolsBin)
+	}
+	for i := len(prepend) - 1; i >= 0; i-- {
+		if prepend[i] != "" {
+			env = prependPath(env, prepend[i])
+		}
 	}
 	if extra := toolExtraDirs(); len(extra) > 0 {
 		env = appendPath(env, extra...)

@@ -42,6 +42,18 @@ type Toolchain struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// EnvInfo reports the state of one portable environment package on a node
+// (e.g. node-22.12.0, python-3.12.16, zig-0.14.0-dev.2456).
+type EnvInfo struct {
+	Key        string `json:"key"` // unique package key, e.g. node-22.12.0
+	ID         string `json:"id"`  // node / python / zig
+	Version    string `json:"version"`
+	Installed  bool   `json:"installed"`
+	Installing bool   `json:"installing,omitempty"`
+	Progress   int    `json:"progress,omitempty"` // 0..100 while installing
+	Error      string `json:"error,omitempty"`
+}
+
 // Node describes one agent machine.
 type Node struct {
 	ID         string      `json:"id"`
@@ -62,6 +74,7 @@ type Node struct {
 	FirstSeen  int64       `json:"first_seen"`
 	LastSeen   int64       `json:"last_seen"`
 	Toolchains []Toolchain `json:"toolchains,omitempty"`
+	Envs       []EnvInfo   `json:"envs,omitempty"`        // portable environment packages cached on the node
 	EnvPending []string    `json:"env_pending,omitempty"` // install requests waiting for the node
 }
 
@@ -75,6 +88,7 @@ type Heartbeat struct {
 	MemTotal   uint64      `json:"mem_total"`
 	MemUsed    uint64      `json:"mem_used"`
 	Toolchains []Toolchain `json:"toolchains,omitempty"`
+	Envs       []EnvInfo   `json:"envs,omitempty"`
 }
 
 // HeartbeatResp is returned by POST /api/agent/heartbeat.
@@ -89,6 +103,7 @@ type TaskSpec struct {
 	Cmd        string            `json:"cmd"`            // shell command line
 	Dir        string            `json:"dir,omitempty"`  // working dir relative to bundle root (or scratch)
 	Env        map[string]string `json:"env,omitempty"`
+	Pkgs       []string          `json:"pkgs,omitempty"`        // portable environments, e.g. "node@22", "python@3.12"
 	TimeoutSec int               `json:"timeout_sec,omitempty"` // 0 = default (600s)
 	BundleID   string            `json:"bundle_id,omitempty"`
 	Artifacts  []string          `json:"artifacts,omitempty"` // globs relative to work dir, collected back to master

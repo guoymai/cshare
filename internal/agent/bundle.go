@@ -125,18 +125,22 @@ func (b *bundleManager) prune(keepID string) {
 }
 
 // extractTarGz extracts a .tgz into dest, rejecting path traversal and
-// symlinks pointing outside dest.
+// symlinks pointing outside dest. Symlinks are materialized in a second pass
+// (after all regular entries exist) and fall back to copying the referenced
+// file/dir when the OS refuses to create a symlink (Windows without privilege).
 func extractTarGz(r io.Reader, dest string) error {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return err
 	}
 	defer gz.Close()
+	type pendingLink struct{ target, link string }
+	var links []pendingLink
 	tr := tar.NewReader(gz)
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			break
 		}
 		if err != nil {
 			return err
@@ -183,10 +187,39 @@ func extractTarGz(r io.Reader, dest string) error {
 			if !withinDir(dest, resolved) {
 				continue
 			}
-			_ = os.MkdirAll(filepath.Dir(target), 0o755)
-			_ = os.Remove(target)
-			_ = os.Symlink(filepath.FromSlash(ln), target)
+			links = append(links, pendingLink{target: target, link: ln})
 		}
+	}
+	for _, l := range links {
+		linkOrDeref(dest, l.target, l.link)
+	}
+	return nil
+}
+
+// linkOrDeref materializes target as a symlink to the relative link; if the
+// OS refuses (e.g. Windows symlink privilege missing), it copies the already
+// extracted file or directory at the resolved location instead.
+func linkOrDeref(dest, target, link string) {
+	resolved := filepath.Clean(filepath.Join(filepath.Dir(target), filepath.FromSlash(link)))
+	if !withinDir(dest, target) || !withinDir(dest, resolved) {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(target), 0o755)
+	_ = os.RemoveAll(target)
+	if err := os.Symlink(filepath.FromSlash(link), target); err == nil {
+		return
+	}
+	if resolved == target {
+		return
+	}
+	if st, err := os.Stat(resolved); err == nil {
+		if st.IsDir() {
+			if destOf, err := filepath.EvalSymlinks(resolved); err == nil && withinDir(dest, destOf) {
+				_ = copyTree(destOf, target)
+			}
+			return
+		}
+		_ = copyFile(resolved, target, st.Mode().Perm())
 	}
 }
 
@@ -233,8 +266,25 @@ func copyTree(src, dst string) error {
 			if err != nil {
 				return nil
 			}
-			_ = os.Remove(target)
-			return os.Symlink(link, target)
+			_ = os.RemoveAll(target)
+			if err := os.Symlink(link, target); err == nil {
+				return nil
+			}
+			// Windows without symlink privilege (or a transient ERROR_INVALID_HANDLE):
+			// dereference from the source tree, which is already complete, so the
+			// task still sees the linked file/directory contents.
+			real, err := filepath.EvalSymlinks(p)
+			if err != nil || !withinDir(src, real) {
+				return nil
+			}
+			st, err := os.Stat(real)
+			if err != nil {
+				return nil
+			}
+			if st.IsDir() {
+				return copyTree(real, target)
+			}
+			return copyFile(real, target, st.Mode().Perm())
 		case info.IsDir():
 			return os.MkdirAll(target, 0o755)
 		case info.Mode().IsRegular():

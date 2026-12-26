@@ -37,17 +37,22 @@ type Config struct {
 	WorkDir       string // work dir for the embedded local agent
 	Discover      bool   // answer LAN UDP discovery probes (zero-config agent join)
 	DiscoverToken bool   // include the cluster token in discovery replies
-	DiscoverPort  int    // UDP port for discovery (0 = discovery.DefaultUDPPort)
+	DiscoverPort  int    // UDP port for discovery (0 = discovery.Port())
+
+	// peerDiscover overrides LAN peer probing (tests only).
+	peerDiscover func(ctx context.Context, timeout time.Duration) []discovery.Announce
 }
 
 // Server is the scheduler + HTTP API + dashboard.
 type Server struct {
-	cfg   Config
-	store *Store
-	mux   *http.ServeMux
-	logf  func(string, ...any)
-	srv   *http.Server
-	local *localCtrl
+	cfg            Config
+	store          *Store
+	mux            *http.ServeMux
+	logf           func(string, ...any)
+	srv            *http.Server
+	local          *localCtrl
+	elect          *election
+	proxyTransport *http.Transport
 }
 
 // DefaultDataDir returns ~/.cshare/master.
@@ -73,7 +78,8 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), logf: cfg.Logf}
+	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), logf: cfg.Logf,
+		proxyTransport: &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: 60 * time.Second}}
 	if cfg.Worker {
 		s.local = newLocalCtrl(cfg.DataDir, cfg.WorkDir, cfg.Slots, st, cfg.Logf)
 	}
@@ -88,25 +94,26 @@ func (s *Server) routes() {
 	m := s.mux
 	m.HandleFunc("GET /{$}", s.handleIndex)
 	m.HandleFunc("GET /api/health", s.handleHealth)
-	m.HandleFunc("GET /api/state", s.auth(s.handleState))
-
-	m.HandleFunc("POST /api/agent/register", s.auth(s.handleRegister))
-	m.HandleFunc("POST /api/agent/heartbeat", s.auth(s.handleHeartbeat))
-	m.HandleFunc("POST /api/agent/pull", s.auth(s.handlePull))
-
-	m.HandleFunc("POST /api/task/{id}/result", s.auth(s.handleResult))
-	m.HandleFunc("POST /api/task/{id}/artifact", s.auth(s.handleArtifactPut))
-	m.HandleFunc("GET /api/task/{id}/artifact", s.auth(s.handleArtifactGet))
-	m.HandleFunc("GET /api/task/{id}", s.auth(s.handleTaskGet))
-
-	m.HandleFunc("POST /api/jobs", s.auth(s.handleJobCreate))
-	m.HandleFunc("GET /api/jobs/{id}", s.auth(s.handleJobGet))
-	m.HandleFunc("POST /api/jobs/{id}/cancel", s.auth(s.handleJobCancel))
-
-	m.HandleFunc("POST /api/bundles", s.auth(s.handleBundlePut))
-	m.HandleFunc("GET /api/bundles/{id}", s.auth(s.handleBundleGet))
-
+	m.HandleFunc("GET /api/state", s.auth(s.handleStateRole))
 	m.HandleFunc("POST /api/local/resources", s.auth(s.handleLocalResources))
+	m.HandleFunc("POST /api/nodes/{id}/slots", s.auth(s.cluster(s.handleNodeSlots)))
+
+	// Everything below runs on the elected leader; followers reverse-proxy.
+	m.HandleFunc("POST /api/agent/register", s.auth(s.cluster(s.handleRegister)))
+	m.HandleFunc("POST /api/agent/heartbeat", s.auth(s.cluster(s.handleHeartbeat)))
+	m.HandleFunc("POST /api/agent/pull", s.auth(s.cluster(s.handlePull)))
+
+	m.HandleFunc("POST /api/task/{id}/result", s.auth(s.cluster(s.handleResult)))
+	m.HandleFunc("POST /api/task/{id}/artifact", s.auth(s.cluster(s.handleArtifactPut)))
+	m.HandleFunc("GET /api/task/{id}/artifact", s.auth(s.cluster(s.handleArtifactGet)))
+	m.HandleFunc("GET /api/task/{id}", s.auth(s.cluster(s.handleTaskGet)))
+
+	m.HandleFunc("POST /api/jobs", s.auth(s.cluster(s.handleJobCreate)))
+	m.HandleFunc("GET /api/jobs/{id}", s.auth(s.cluster(s.handleJobGet)))
+	m.HandleFunc("POST /api/jobs/{id}/cancel", s.auth(s.cluster(s.handleJobCancel)))
+
+	m.HandleFunc("POST /api/bundles", s.auth(s.cluster(s.handleBundlePut)))
+	m.HandleFunc("GET /api/bundles/{id}", s.auth(s.cluster(s.handleBundleGet)))
 }
 
 // Run listens and serves until ctx is canceled.
@@ -117,9 +124,14 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	s.srv = &http.Server{Handler: s.mux, ReadHeaderTimeout: 10 * time.Second}
+	s.elect = newElection(selfURLFor(s.cfg.Listen, port), s.cfg.Token, s.cfg.DiscoverToken, s.logf)
 
 	if s.cfg.Discover {
-		go s.serveDiscovery(ctx, port)
+		go s.serveDiscovery(ctx)
+		go s.runElectionLoop(ctx)
+	} else {
+		s.elect.forceLeader()
+		s.logf("独立模式（--discover=false）：本机直接作为集群 leader，不做局域网选举")
 	}
 
 	go func() {
@@ -158,6 +170,8 @@ func (s *Server) Run(ctx context.Context) error {
 		}()
 	}
 
+	go s.syncLocalLimitLoop(ctx)
+
 	s.printBanner(port)
 
 	errCh := make(chan error, 1)
@@ -176,29 +190,43 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 }
 
-// serveDiscovery answers LAN UDP discovery probes so agents and the CLI can
-// find this master without any manual address/token configuration.
-func (s *Server) serveDiscovery(ctx context.Context, httpPort int) {
-	dport := s.cfg.DiscoverPort
-	if dport <= 0 {
-		dport = discovery.DefaultUDPPort
-	}
-	host, _ := os.Hostname()
-	ann := discovery.Announce{
-		Magic:   discovery.Magic,
-		Name:    host,
-		URL:     fmt.Sprintf("http://127.0.0.1:%d", httpPort),
-		Version: proto.Version,
-	}
-	if ips := localIPv4s(); len(ips) > 0 {
-		ann.URL = fmt.Sprintf("http://%s:%d", ips[0], httpPort)
-	}
-	if s.cfg.DiscoverToken {
-		ann.Token = s.cfg.Token
-	}
-	if err := discovery.Serve(ctx, dport, ann, s.logf); err != nil && ctx.Err() == nil {
+// serveDiscovery answers LAN UDP discovery probes so agents, the CLI and peer
+// masters can find each other without manual configuration. The reply is built
+// on every probe from the current election role.
+func (s *Server) serveDiscovery(ctx context.Context) {
+	dport := s.discoveryPort()
+	if err := discovery.ServeFunc(ctx, dport, s.elect.announce, s.logf); err != nil && ctx.Err() == nil {
 		s.logf("UDP 自动发现不可用（UDP %d）: %v；HTTP 服务照常运行", dport, err)
 	}
+}
+
+func (s *Server) discoveryPort() int {
+	if s.cfg.DiscoverPort > 0 {
+		return s.cfg.DiscoverPort
+	}
+	return discovery.Port()
+}
+
+// selfURLFor builds this master's reachable URL from the listen address.
+func selfURLFor(listen string, port int) string {
+	host, _, err := net.SplitHostPort(listen)
+	if err == nil {
+		h := strings.Trim(host, "[]")
+		if h != "" {
+			if ip := net.ParseIP(h); ip != nil {
+				if ip.IsLoopback() {
+					return fmt.Sprintf("http://127.0.0.1:%d", port)
+				}
+				if !ip.IsUnspecified() {
+					return fmt.Sprintf("http://%s:%d", h, port)
+				}
+			}
+		}
+	}
+	if ips := localIPv4s(); len(ips) > 0 {
+		return fmt.Sprintf("http://%s:%d", ips[0], port)
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
 }
 
 func (s *Server) printBanner(port int) {
@@ -215,7 +243,7 @@ func (s *Server) printBanner(port int) {
 		s.logf("开放模式: 未设置 --token，局域网内任何设备都能发现并自动加入（加 --token <口令> 可开启校验）")
 	}
 	if s.cfg.Worker {
-		s.logf("本机已同时作为工作节点加入集群（master --worker）")
+		s.logf("本机已同时作为工作节点加入算力池（master --worker）")
 		if s.local != nil {
 			units, max := s.local.snapshot()
 			enabled := 0
@@ -228,10 +256,7 @@ func (s *Server) printBanner(port int) {
 		}
 	}
 	if s.cfg.Discover {
-		dport := s.cfg.DiscoverPort
-		if dport <= 0 {
-			dport = discovery.DefaultUDPPort
-		}
+		dport := s.discoveryPort()
 		note := ""
 		switch {
 		case s.cfg.Token == "":
@@ -241,7 +266,7 @@ func (s *Server) printBanner(port int) {
 		case !s.cfg.DiscoverToken:
 			note = "，应答不含口令（agent 需显式 --token）"
 		}
-		s.logf("自动发现: 已开启（UDP %d%s）— 局域网内直接运行 cshare agent 即可自动加入", dport, note)
+		s.logf("自动发现/选举: 已开启（UDP %d%s）— 每台机器都运行 master 即可；自动选出一个 leader 统一调度，其余 master 自动把本机算力接入 leader", dport, note)
 	} else {
 		s.logf("自动发现: 已关闭（--discover=false）")
 	}
@@ -329,7 +354,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	st := s.store.State()
-	st.Local = s.localView(r)
+	st.Local = s.buildLocalView(st.Nodes, r != nil && isLocalRequest(r))
+	st.Cluster = s.clusterView()
 	writeJSON(w, http.StatusOK, st)
 }
 

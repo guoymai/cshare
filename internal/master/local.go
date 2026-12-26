@@ -123,8 +123,9 @@ func (c *localCtrl) saveLocked(units []bool) error {
 	return os.Rename(tmp, c.path)
 }
 
-// localView builds the LocalView exposed in /api/state for this request.
-func (s *Server) localView(r *http.Request) *proto.LocalView {
+// localView builds the LocalView for this machine using the given cluster node
+// list for its live stats (pool, running, online).
+func (s *Server) buildLocalView(nodes []proto.Node, editable bool) *proto.LocalView {
 	c := s.local
 	if c == nil {
 		return nil
@@ -134,21 +135,34 @@ func (s *Server) localView(r *http.Request) *proto.LocalView {
 		NodeID:   c.nodeID,
 		MaxSlots: max,
 		Units:    units,
-		Editable: r != nil && isLocalRequest(r),
+		Editable: editable,
 	}
 	for _, u := range units {
 		if u {
 			v.EnabledSlots++
 		}
 	}
-	if n, ok := s.store.GetNode(c.nodeID); ok {
+	for _, n := range nodes {
+		if n.ID != c.nodeID {
+			continue
+		}
 		v.NodeName = n.Name
 		v.Pool = n.Pool
 		v.Cores = n.Cores
 		v.Running = n.Running
 		v.Online = proto.NowMS()-n.LastSeen <= NodeOnlineWindowMS
+		break
 	}
 	return v
+}
+
+// localView builds the LocalView exposed in /api/state for this request.
+func (s *Server) localView(r *http.Request) *proto.LocalView {
+	if s.local == nil {
+		return nil
+	}
+	st := s.store.State()
+	return s.buildLocalView(st.Nodes, r != nil && isLocalRequest(r))
 }
 
 func (s *Server) handleLocalResources(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +185,20 @@ func (s *Server) handleLocalResources(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.localView(r))
+	if s.isLeader() {
+		writeJSON(w, http.StatusOK, s.localView(r))
+		return
+	}
+	// Follower: push the new cap to the leader immediately, then respond with
+	// the merged cluster node stats if the leader is reachable.
+	_ = s.pushLocalLimit(r.Context())
+	var nodes []proto.Node
+	if target, token, ok := s.electedTarget(); ok {
+		if st, err := s.fetchLeaderState(r.Context(), target, token); err == nil {
+			nodes = st.Nodes
+		}
+	}
+	writeJSON(w, http.StatusOK, s.buildLocalView(nodes, r != nil && isLocalRequest(r)))
 }
 
 // isLocalRequest reports whether the HTTP request originates from this machine

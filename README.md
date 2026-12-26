@@ -6,6 +6,7 @@
 - 单文件二进制、零依赖（不需要 Python/Docker/Go 运行时），交叉编译到 macOS(arm64/amd64)、Windows(amd64)、Linux(amd64)
 - 任务可按编译单元 / 测试包 / 文件行 **切片并行**（`--items`），自动打包代码（`--sync`）、回收产物（`--artifact` + `--collect`）
 - 节点自动上报 CPU 利用率、内存、负载；任务超时杀进程树、节点失联自动重排
+- **每台机器都运行 `cshare master`，局域网自动选举 leader**：所有 master 都能互发现，自动选出一个统一调度；其余自动作为 follower 把本机算力接入 leader，本机看板照常显示全局状态和本机算力勾选；leader 掉线自动重选
 
 ## 你的三台机器与「节点池」
 
@@ -55,75 +56,73 @@ cd cshare
 
 其他机器直接 clone 即可用，**不需要装 Go**：交叉编译好的四平台二进制就在 `dist/`（`cshare-darwin-arm64` / `cshare-darwin-amd64` / `cshare-windows-amd64.exe` / `cshare-linux-amd64`）。改代码后重出 `dist/`：`./build.sh`（需要 Go 1.22+）。
 
-## macOS 菜单栏应用（cshare.app / dmg）
+## macOS 菜单栏应用（cshare-topbar.app / dmg）
 
-`dist/cshare-macos.dmg` 是 macOS 菜单栏 app 安装包（universal：Intel + Apple Silicon 都能跑），内置 CLI 与 agent。
-把 app 拖进 Applications，双击打开后菜单栏出现 CPU 图标：
+`dist/cshare-macos.dmg` 是 macOS 菜单栏常驻 app 安装包（universal：Intel + Apple Silicon 都能跑），内置最新的 `cshare master`（无口令开放模式）。
+把 app 拖进 Applications，双击打开后菜单栏出现图标，app 自动拉起内置 master 并参与局域网自动选举；不需要任何设置或填写 token：
 
-- 首次打开弹出「cshare 节点设置」：填 **Master 地址**（`http://192.168.1.20:7979`）、**口令 Token**、**节点名称**（如 `my-mac`）、**并发槽位**（留空 = 核数-1，填 4 = 全核）→ 保存即接入算力池
-- 菜单里看在线状态 / 池 / 槽位占用 / CPU%，可一键 **打开看板**、**打开节点日志**（`~/Library/Logs/cshare-agent.log`）、启动/停止节点、改设置、退出
-- 配置存 `~/.cshare/app.json`；退出 app（或 kill）会自动结束内置 agent，不留孤儿进程
-- 同一台机器不要再同时开终端 agent，否则会出现同名双节点
+- 菜单里直接看本机角色（**leader 统一调度** / **follower → leader 名称**）、在线节点数、运行 / 排队任务、节点列表（核数 / 槽位 / CPU / 内存）与最近任务
+- 可一键 **打开控制台**（`http://127.0.0.1:7979/`，全局看板，可勾选本机参与调度的 CPU 槽位）、复制局域网看板地址、启动 / 停止 / 重启 master、打开日志（`~/.cshare/app.log`）
+- 退出 app 会自动结束内置 master，不留孤儿进程；若本机已有外部 master 在跑，app 只连看板不再重复启动
 
-本机已安装：`/Applications/cshare.app`，并把内置 CLI 链接到 `~/.local/bin/cshare`（可终端直接 `cshare run -- ...`）。
-重新构建 app + dmg：`./macapp/build.sh`（需要 Xcode 命令行工具；源码在 `macapp/main.swift`、`macapp/Info.plist`）。
+本机已安装：`~/Applications/cshare-topbar.app`，并把 CLI 拷到 `~/.local/bin/cshare`（终端可直接 `cshare status` / `cshare run -- ...`）。
+重新构建 app + dmg：`./macapp/build.sh`（需要 Xcode 命令行工具；源码在 `macapp/main.swift`、`macapp/Info.plist`、`macapp/cshare.icns`）。
 
-## 快速开始（三台机器部署）
+## 快速开始（每台机器跑同样的程序）
 
-> 假设 Mac mini 常开，作为 master（IP 假设为 `192.168.1.20`，改成你实际的；Mac 上看 IP：`ipconfig getifaddr en0`）。
-> 想用本机当 master 也行：把下面前两步换一下即可（`--worker` 默认会把本机纳入算力）。
+不再需要预先指定哪台是 master：**每台机器都运行 `cshare master`**（或打开 `cshare-topbar.app`），局域网 UDP 自动发现后会选出一个 leader 统一调度，其余机器自动作为 follower 把本机算力接入。任意一台机器都能提交任务和查看看板。
 
 **1. 分发二进制**（`cshare/dist/` 目录）
 
 | 机器 | 文件 |
 |---|---|
-| 本机 | `dist/cshare-darwin-amd64` |
-| Mac mini | `dist/cshare-darwin-arm64` |
-| Windows 台式机 | `dist/cshare-windows-amd64.exe` |
+| macOS Apple Silicon | `dist/cshare-darwin-arm64` |
+| macOS Intel | `dist/cshare-darwin-amd64` |
+| Windows x64 | `dist/cshare-windows-amd64.exe` |
+| Linux x64 | `dist/cshare-linux-amd64` |
 
-拷贝方式随意：`scp`、AirDrop、U 盘。macOS 上第一次运行可能需要 `chmod +x cshare-*`（或右键打开放行 Gatekeeper），Windows 的 exe 可能需要在防火墙提示里点「允许」。
+拷贝方式随意：`scp`、AirDrop、U 盘。macOS 上第一次运行可能需要 `chmod +x cshare-*`（或右键打开放行 Gatekeeper），Windows 的 exe 可能需要在防火墙提示里点「允许」（首次监听 7979 时）。
 
-**2. Mac mini —— 启动 master（同时本机也作为算力节点）**
-
-```bash
-./cshare-darwin-arm64 master --token mysecret --name mac-mini
-# 本机默认全部核心参与（槽位=核数）；--slots N 可限制最大槽位，控制台还能逐核勾选
-```
-
-终端会打印看板地址，例如 `http://192.168.1.20:7979/?token=mysecret`。首次运行 macOS 可能弹窗询问是否允许接受传入连接，选允许。
-
-**3. Windows 台式机 —— 加入集群**
-
-```bat
-cshare-windows-amd64.exe agent --master http://192.168.1.20:7979 --token mysecret --name win-pc
-```
-
-**4. 本机（Intel Mac）—— 加入集群作为工作节点**
+**2. 每台机器运行同样的命令**
 
 ```bash
-./cshare-darwin-amd64 agent --master http://192.168.1.20:7979 --token mysecret --name my-mac
+# Mac mini
+./cshare-darwin-arm64 master --name mac-mini
+# Windows 台式机
+cshare-windows-amd64.exe master --name win-pc
+# Intel Mac
+./cshare-darwin-amd64 master --name my-mac
 ```
 
-**5. 提交任务（任意一台机器都行，本机最方便）**
+- 默认全部 CPU 核心参与（`--slots N` 可限制最大槽位，控制台还能逐核勾选）
+- 想要口令校验：每台都加 `--token mysecret`（不加即无口令开放模式，见下文）
+- 启动后 1~2 秒内自动完成选举：任意一台打印「已当选集群 leader」，其余打印「已加入集群：leader = http://…」并自动接入本机算力；leader 掉线后存活机器自动重选
+- 首次监听 macOS 可能弹窗询问是否允许接受传入连接，选允许；只需 master 所在机器放行入站 TCP 7979（UDP 7978 用于互相发现）
+
+**3. 提交任务 / 查看状态（任意一台机器都行，零配置）**
 
 ```bash
-export CSHARE_MASTER=http://192.168.1.20:7979
-export CSHARE_TOKEN=mysecret
-
-./cshare-darwin-amd64 status                 # 看到 3 个节点 online
-./cshare-darwin-amd64 run -- 'uname -a'      # 单任务：任意有空槽的节点执行，回显 stdout
+cshare status                 # 看到全部机器的节点（含 follower 接入的算力）
+cshare run -- 'uname -a'      # 任意有空槽的节点执行，回显 stdout
 ```
 
-> 本机也可以单独当 master（不带 Mac mini）：`./cshare-darwin-amd64 master --token mysecret`
+- 每台机器的本机看板 `http://127.0.0.1:7979/`（局域网 `http://<IP>:7979/`）都显示**整个集群**的节点/任务，并保留本机的「本机算力」勾选面板
+- 如果本机是 follower，`cshare run` / 看板请求会自动代理到 elected leader；也可以显式指定 `--master http://<IP>:7979`
+- 纯工作节点也仍支持：不想跑 master 的机器可以直接 `cshare agent`（自动发现 leader 并加入）
+
+> 旧用法（单 master + 各机器 agent）仍然兼容：只有一台机器跑 master、其他机器跑 `cshare agent --master ...` 也能工作；只是现在不再需要手工指定 master。
 >
-> 不想手填 IP / 口令：master 启动后，其他机器直接运行 `cshare agent`（不带任何参数）即可自动发现并加入；`cshare run -- 'uname -a'` 也会自动找到 master（见「使用手册 0) 自动发现」）。
+> 无口令开放模式：所有 master 都不带 `--token` 时（`cshare-topbar.app` / `cshare.app` 默认如此），局域网内任意机器运行 master 或 agent 都能自动发现并加入。
 
 ## 使用手册
 
-### 0) 自动发现 / 自动加入（零配置）
+### 0) 自动发现 / 自动选举 leader（零配置）
 
-- **master 侧**：默认开启局域网 UDP 7978 自动发现应答（`--discover=false` 关闭；`--discover-port N` 或环境变量 `CSHARE_DISCOVER_PORT` 改端口）。
+- **master 侧**：默认开启局域网 UDP 7978 自动发现（`--discover=false` 关闭，关闭后本机直接作为独立 leader、不做选举；`--discover-port N` 或环境变量 `CSHARE_DISCOVER_PORT` 改端口）。
+- **自动选举**：每个 master 周期性互相探测（每轮 0.5s），已有 leader 时新加入的 master 直接跟随（不抢占）；leader 超过约 2.5s 没有应答则存活 master 中实例 ID 最小者自动成为新 leader，其余切换到新 leader；两个 leader 意外相遇时 ID 较大的自动降级。选举不依赖固定机器，谁先/谁常开都可以。
+- **follower 行为**：follower 的 master 不单独调度，所有 `/api/state`、`/api/jobs`、`/api/bundles`、`/api/agent/*` 等请求反向代理给 leader；`/api/state` 返回 leader 的全局数据并把 `local` 换成 follower 本机的资源勾选，所以每台机器的看板都显示全局状态、本机算力面板仍可勾选（改动会同步到 leader 的调度槽位）。选举进行中的短暂 1~2 秒接口返回 503，客户端自动重试。
 - **agent 侧**：其他机器直接 `cshare agent`（不传 `--master` / `--token`）→ 自动探测同网段 master（UDP 7978）→ 采用发现应答里的集群口令 → 自动注册加入；暂时没有 master 时每 2 秒重试，master 后启动也能自动加入。
+- **故障与限制**：leader 挂掉后任务队列在内存中会丢失（当前任务/历史记录不跨节点复制），但各机器节点会自动重连到新 leader（节点 ID 不变，本机算力勾选保留）；跨网段 UDP 被隔离时可能各自选出 leader（多 leader 分区），请确保机器在同一广播域/VLAN。
 - **CLI 侧**：`run` / `status` / `jobs` / `nodes` / `cancel` 未指定 `--master`（及 `$CSHARE_MASTER`）时同样自动发现 master 并取口令，`cshare run -- 'uname -a'` 即可在局域网任意机器零配置提交。
 - 显式传了 `--master` 或 `$CSHARE_MASTER` 时行为不变（手动地址优先）；只缺 `--token` 时也会尝试用发现应答补上（地址匹配时）。
 - 安全说明：发现应答默认携带集群口令（局域网 UDP 明文，与 HTTP 明文同级）；敏感网络可用 `--discover-token=false`（节点需显式 `--token`）或 `--discover=false` 完全关闭发现。
@@ -135,6 +134,7 @@ export CSHARE_TOKEN=mysecret
 - 取消勾选某些核心：立即生效，主控不再向本机派发超过已勾选数量的并发任务；已在运行的任务继续跑完，排队任务转给其他节点（没有其他节点时继续等待）。「全选」「全不选」可一键切换；全部取消时本机不领取新任务。
 - 勾选结果持久保存在数据目录的 `local_resources.json`（默认 `~/.cshare/master/local_resources.json`），重启后保持；本机最大槽位数默认等于核数，可用 `master --slots N` 限制。
 - 仅本机访问（回环或本机网卡地址）可修改，远程打开看板只读；接口：`POST /api/local/resources`，body `{"units":[true,false,...]}`，返回更新后的 `local` 视图。
+- follower 上同样生效：修改后立即通过 `POST /api/nodes/{id}/slots` 把本机启用槽位数同步给 leader；leader 切换时后台每秒重试同步，重启/重选后勾选配置从本机 `local_resources.json` 恢复。
 
 ### 1) 通用任务：`cshare run`
 
@@ -293,7 +293,7 @@ schtasks /Create /F /TN "cshare-agent" /SC ONSTART /RU SYSTEM ^
 - Windows 上命令用 `cmd /C` 语法；`{item}` 占位符不要手动加引号（工具按当前提交机 OS 自动转义；从 mac 给 Windows 池提交含空格/特殊字符的 items 时，请改在 Windows 上用 exe 提交）
 - 取消（`cancel`）只取消排队中的子任务；已开始运行的任务没有强制 kill（会正常跑完，超时由 `--timeout` 兜底）
 - 节点失联判定 60s：运行中任务重排一次（要求任务可重复执行），第二次失联标 `lost`
-- master 状态全在内存，重启后任务/节点历史清空（bundle 与产物缓存文件保留）；节点会每 3s 自动重连重新注册
+- master 状态全在内存，重启或 leader 故障重选后任务/节点历史清空（bundle 与产物缓存文件保留）；节点会每 3s 自动重连重新注册
 - 未知 agent 依赖的隔离：任务以 agent 的 OS 用户权限运行，没有沙箱，只能把集群给可信的人/机器用
 - 不做的：跨架构二进制兼容（见开头「节点池」）、对 `make/ninja/cargo` 的源码级分布式改造（按单元切分由 `--items` 完成）、任务间依赖 DAG
 

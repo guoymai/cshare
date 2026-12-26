@@ -174,15 +174,26 @@ type LocalView struct {
 	Editable     bool   `json:"editable"` // true when the request comes from this machine
 }
 
+// ClusterView describes this machine's view of the master election.
+type ClusterView struct {
+	Role       string `json:"role"` // leader / follower / candidate
+	NodeID     string `json:"node_id"`
+	LeaderID   string `json:"leader_id,omitempty"`
+	LeaderURL  string `json:"leader_url,omitempty"`
+	LeaderName string `json:"leader_name,omitempty"`
+	Peers      int    `json:"peers"`
+}
+
 // StateView is the payload of GET /api/state (used by the dashboard).
 type StateView struct {
-	Now     int64      `json:"now"`
-	Version string     `json:"version"`
-	Nodes   []Node     `json:"nodes"`
-	Jobs    []Job      `json:"jobs"`
-	Tasks   []Task     `json:"tasks"`
-	Stats   Stats      `json:"stats"`
-	Local   *LocalView `json:"local,omitempty"`
+	Now     int64        `json:"now"`
+	Version string       `json:"version"`
+	Nodes   []Node       `json:"nodes"`
+	Jobs    []Job        `json:"jobs"`
+	Tasks   []Task       `json:"tasks"`
+	Stats   Stats        `json:"stats"`
+	Local   *LocalView   `json:"local,omitempty"`
+	Cluster *ClusterView `json:"cluster,omitempty"`
 }
 
 // BundleResp is returned by POST /api/bundles.

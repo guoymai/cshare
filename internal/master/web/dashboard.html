@@ -264,6 +264,7 @@
   </div>
   <div class="top-right">
     <input id="token" type="password" placeholder="集群 token（未启用则留空）" autocomplete="off" spellcheck="false">
+    <div id="role" class="conn" style="display:none"><span class="dot"></span><span id="roleText"></span></div>
     <div id="conn" class="conn"><span class="dot"></span><span id="connText">连接中…</span></div>
     <span id="clock" class="mono muted"></span>
   </div>
@@ -446,6 +447,7 @@
     document.getElementById('foot').textContent = 'cshare v' + state.version + ' · 调度器时间 ' + new Date(now).toLocaleString() + ' · 每 1.5s 自动刷新';
     renderStats(state.stats || {});
     renderLocal(state.local);
+    renderRole(state.cluster);
     renderNodes(state.nodes || [], now);
     renderJobs(state.jobs || [], now);
     renderTasks(state.tasks || [], now);
@@ -529,6 +531,26 @@
     if (!lastState || !lastState.local || !lastState.local.editable) dis = true;
     localCard.querySelectorAll('input[type=checkbox]').forEach(function (c) { c.disabled = dis; });
     localCard.querySelectorAll('.mini-btn').forEach(function (b) { b.disabled = dis; });
+  }
+
+  function renderRole(c) {
+    const el = document.getElementById('role');
+    const txt = document.getElementById('roleText');
+    if (!c || !c.role) { el.style.display = 'none'; return; }
+    el.style.display = '';
+    el.classList.remove('ok', 'bad');
+    if (c.role === 'leader') {
+      el.classList.add('ok');
+      txt.textContent = '本机 leader · 统一调度';
+      el.title = '本机是集群 leader，正在统一调度所有节点（实例 ' + c.node_id + '，已知对端 ' + (c.peers || 0) + ' 个）';
+    } else if (c.role === 'follower') {
+      el.classList.add('ok');
+      txt.textContent = 'follower → ' + (c.leader_name || c.leader_url || 'leader');
+      el.title = '本机为 follower，算力已接入 leader：' + (c.leader_url || '') + '（实例 ' + (c.leader_id || '') + '）';
+    } else {
+      txt.textContent = '正在选举 leader…';
+      el.title = '集群正在选举 leader，数秒内自动完成';
+    }
   }
 
   function renderLocal(local) {

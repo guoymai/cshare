@@ -33,9 +33,13 @@ const (
 type Announce struct {
 	Magic   string `json:"magic"`
 	Name    string `json:"name,omitempty"` // master host name
-	URL     string `json:"url"`            // e.g. http://192.168.1.20:7979
+	URL     string `json:"url"`            // reachable master URL (leader URL once elected)
 	Version string `json:"version,omitempty"`
 	Token   string `json:"token,omitempty"` // cluster token (when advertised)
+	// Master election fields (all masters answer discovery and elect one leader).
+	ID      string `json:"id,omitempty"`       // stable id of this master instance
+	SelfURL string `json:"self_url,omitempty"` // this master's own HTTP URL
+	Role    string `json:"role,omitempty"`     // "leader" | "follower" | "candidate"
 }
 
 // Valid reports whether the announce looks like a usable cshare master.
@@ -63,11 +67,14 @@ func control(network, address string, c syscall.RawConn) error {
 // Serve answers discovery probes with ann until ctx is canceled.
 // port <= 0 selects DefaultUDPPort. logf may be nil.
 func Serve(ctx context.Context, port int, ann Announce, logf func(string, ...any)) error {
+	return ServeFunc(ctx, port, func() Announce { return ann }, logf)
+}
+
+// ServeFunc is like Serve but calls annFn for every probe, so a master can
+// advertise a role that changes over time (election / failover).
+func ServeFunc(ctx context.Context, port int, annFn func() Announce, logf func(string, ...any)) error {
 	if port <= 0 {
 		port = DefaultUDPPort
-	}
-	if ann.Magic == "" {
-		ann.Magic = Magic
 	}
 	lc := net.ListenConfig{Control: control}
 	pc, err := lc.ListenPacket(ctx, "udp4", fmt.Sprintf(":%d", port))
@@ -78,10 +85,6 @@ func Serve(ctx context.Context, port int, ann Announce, logf func(string, ...any
 	stop := context.AfterFunc(ctx, func() { _ = pc.Close() })
 	defer stop()
 
-	payload, err := json.Marshal(ann)
-	if err != nil {
-		return err
-	}
 	buf := make([]byte, 1024)
 	for {
 		n, addr, err := pc.ReadFrom(buf)
@@ -104,6 +107,14 @@ func Serve(ctx context.Context, port int, ann Announce, logf func(string, ...any
 		if strings.TrimSpace(string(buf[:n])) != Request {
 			continue
 		}
+		ann := annFn()
+		if ann.Magic == "" {
+			ann.Magic = Magic
+		}
+		payload, merr := json.Marshal(ann)
+		if merr != nil {
+			continue
+		}
 		if _, werr := pc.WriteTo(payload, addr); werr != nil && logf != nil {
 			logf("发现应答失败（%s）: %v", addr, werr)
 		}
@@ -113,6 +124,30 @@ func Serve(ctx context.Context, port int, ann Announce, logf func(string, ...any
 // Discover probes the LAN for a cshare master and returns the first valid reply.
 // timeout <= 0 defaults to 800ms.
 func Discover(ctx context.Context, timeout time.Duration) (*Announce, error) {
+	all, err := discover(ctx, Port(), timeout, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return nil, errors.New("局域网内未发现 cshare master（UDP " + strconv.Itoa(Port()) + "）")
+	}
+	return &all[0], nil
+}
+
+// DiscoverAll probes the LAN and collects every distinct valid reply received
+// before the timeout. Used by masters to see all peers for leader election.
+func DiscoverAll(ctx context.Context, port int, timeout time.Duration) []Announce {
+	if port <= 0 {
+		port = Port()
+	}
+	all, err := discover(ctx, port, timeout, true)
+	if err != nil {
+		return nil
+	}
+	return all
+}
+
+func discover(ctx context.Context, dport int, timeout time.Duration, all bool) ([]Announce, error) {
 	if timeout <= 0 {
 		timeout = 800 * time.Millisecond
 	}
@@ -137,11 +172,12 @@ func Discover(ctx context.Context, timeout time.Duration) (*Announce, error) {
 
 	_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 	req := []byte(Request)
-	dport := Port()
 	for _, ip := range probeTargets() {
 		_, _ = conn.WriteToUDP(req, &net.UDPAddr{IP: ip, Port: dport})
 	}
 
+	var out []Announce
+	seen := map[string]bool{}
 	buf := make([]byte, 2048)
 	for {
 		remaining := time.Until(deadline)
@@ -152,7 +188,7 @@ func Discover(ctx context.Context, timeout time.Duration) (*Announce, error) {
 		n, from, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return out, ctx.Err()
 			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
@@ -165,34 +201,60 @@ func Discover(ctx context.Context, timeout time.Duration) (*Announce, error) {
 			continue
 		}
 		normalizeReply(&ann, from)
-		return &ann, nil
+		key := ann.ID
+		if key == "" {
+			key = ann.URL + "|" + ann.SelfURL
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, ann)
+		if !all {
+			return out, nil
+		}
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return out, ctx.Err()
 	}
-	return nil, errors.New("局域网内未发现 cshare master（UDP " + strconv.Itoa(dport) + "）")
+	if len(out) == 0 {
+		return nil, errors.New("局域网内未发现 cshare master（UDP " + strconv.Itoa(dport) + "）")
+	}
+	return out, nil
 }
 
 // normalizeReply rewrites the announced URL host to the source IP of the reply
 // so the URL is reachable from the asker even if the master advertises a
 // different interface (VPN, multiple NICs, ...).
 func normalizeReply(ann *Announce, from *net.UDPAddr) {
-	u, err := url.Parse(strings.TrimSpace(ann.URL))
-	if err != nil || u.Host == "" {
-		return
-	}
-	if from != nil && from.IP != nil && !from.IP.IsUnspecified() {
-		port := u.Port()
-		if port == "" {
-			if u.Scheme == "https" {
-				port = "443"
-			} else {
-				port = "80"
-			}
+	rewriteHost := func(raw string) string {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Host == "" {
+			return raw
 		}
-		u.Host = net.JoinHostPort(from.IP.String(), port)
+		// An explicitly loopback-only master can only be reached via loopback;
+		// don't rewrite it to the interface IP of the reply.
+		switch strings.ToLower(u.Hostname()) {
+		case "127.0.0.1", "::1", "localhost":
+			return strings.TrimRight(u.String(), "/")
+		}
+		if from != nil && from.IP != nil && !from.IP.IsUnspecified() {
+			port := u.Port()
+			if port == "" {
+				if u.Scheme == "https" {
+					port = "443"
+				} else {
+					port = "80"
+				}
+			}
+			u.Host = net.JoinHostPort(from.IP.String(), port)
+		}
+		return strings.TrimRight(u.String(), "/")
 	}
-	ann.URL = strings.TrimRight(u.String(), "/")
+	ann.URL = rewriteHost(ann.URL)
+	if ann.SelfURL != "" {
+		ann.SelfURL = rewriteHost(ann.SelfURL)
+	}
 }
 
 // probeTargets returns the broadcast + loopback addresses to probe:

@@ -164,9 +164,12 @@ func printMasterUsage() {
   --slots N          本机最大并发槽位（0 = 自动：等于核数，默认全部参与；控制台可勾选启用）
   --work DIR         本机节点工作目录（默认 ~/.cshare/agent）
   --quiet            不打印日志
-  --discover         局域网 UDP 自动发现（默认 true；--discover=false 关闭）
+  --discover         局域网 UDP 自动发现 + 自动选举 leader（默认 true；--discover=false 关闭，本机直接当独立 leader）
   --discover-token   发现应答包含集群口令，便于自动加入（默认 true；局域网明文，可 --discover-token=false 关闭）
   --discover-port N  自动发现 UDP 端口（默认 7978；也可用环境变量 CSHARE_DISCOVER_PORT）
+
+每台机器都运行 cshare master：局域网内自动选出一个 leader（其余 master 自动成为 follower，
+把本机算力接入 leader；本机看板显示全局状态，仍可勾选本机算力槽位）。leader 掉线会自动重选。
 `)
 }
 
@@ -200,16 +203,22 @@ func usage() {
   cshare cancel <job-id>               取消批次里还在排队的子任务
   cshare version
 
-自动发现 / 自动加入（零配置，UDP 7978）:
-  cshare master 默认应答局域网发现；其他机器直接运行（不需要 --master/--token）:
-    cshare agent                        # 自动发现同网段 master 并加入，口令随发现应答自动获取
-  cshare run / status / jobs / nodes / cancel 未指定 --master 时同样自动发现 master。
-  master 侧: --discover=false 关闭发现；--discover-token=false 应答不带口令；--discover-port 改端口。
+自动发现 / 自动选举（零配置，UDP 7978）:
+  每台机器都运行 cshare master（不需要区分主从，也不用单独跑 agent）：
+    - 局域网内所有 master 互相发现，自动选出一个 leader 做统一调度；
+    - 其余 master 自动成为 follower：把本机算力接入 leader，本机看板代理显示全局状态，
+      仍可在本机控制台勾选本机参与调度的 CPU 槽位；
+    - leader 掉线后，存活 master 中按规则自动重选新 leader；
+    - 任意一台机器的 cshare run / status / jobs / nodes / cancel 都可用（自动走 leader）。
+    cshare agent 仍保留：适合不想跑 master 的纯工作节点（自动发现 leader 并加入）。
+  master 侧: --discover=false 关闭发现/选举（本机即独立 leader）；--discover-token=false 应答不带口令；
+  --discover-port 改 UDP 端口。
 
-典型部署（master 跑在常开的机器上；其他机器零配置自动发现加入）:
-  本机:        cshare master --token mysecret --name mymac
-  Mac mini:    cshare agent                         # 自动发现 master 并加入（免 IP / 口令）
-  Windows:     cshare.exe agent                     # 同上；也可显式 --master http://<IP>:7979 --token mysecret
+典型部署（每台机器都跑同样的命令）:
+  Mac:        cshare master --name mac-mini          # 或直接双击 cshare-topbar.app
+  Windows:    cshare.exe master --name win-pc
+  Linux:      cshare-linux-amd64 master --name linux-box
+  （加 --token mysecret 可开启口令校验；不加即局域网开放模式）
 
 提交一个任务:
   cshare run --token mysecret --sync . --pool arm64 -- make -j4

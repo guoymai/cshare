@@ -1,450 +1,609 @@
-// cshare 菜单栏应用（macOS）
-//
-// 常驻菜单栏，把本机作为工作节点接入局域网算力池：
-//   - 菜单栏图标显示在线状态，菜单里看槽位/负载
-//   - 启动/停止内置的 cshare agent 进程（本 bundle 的 Resources/cshare-cli）
-//   - 设置 master 地址、口令、节点名、槽位数（存 ~/.cshare/app.json）
-//   - 打开 master 的 Web 看板 / 查看节点日志
-//
-// 崩溃/退出不会留下孤儿进程：退出时终止 agent。
-
 import AppKit
+import Darwin
 import Foundation
 
-// MARK: - 配置
+// MARK: - Wire models (subset of cshare /api/state)
 
-struct Config: Codable {
-    var master: String = ""
-    var token: String = ""
-    var name: String = ""
-    var slots: Int = 0
+struct NodeInfo: Decodable {
+    let id: String
+    let name: String
+    let pool: String
+    let cores: Int
+    let slots: Int
+    let running: Int
+    let cpu_usage: Double
+    let mem_total: UInt64
+    let mem_used: UInt64
+    let last_seen: Int64
 }
 
-let cfgDir = (NSHomeDirectory() as NSString).appendingPathComponent(".cshare")
-let cfgPath = (cfgDir as NSString).appendingPathComponent("app.json")
-let logPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/cshare-agent.log")
-
-func loadConfig() -> Config {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
-          let c = try? JSONDecoder().decode(Config.self, from: data) else {
-        return Config()
-    }
-    return c
+struct JobInfo: Decodable {
+    let id: String
+    let name: String
+    let status: String
+    let total: Int
+    let pending: Int
+    let running: Int
+    let done: Int
+    let failed: Int
 }
 
-func saveConfig(_ c: Config) {
-    try? FileManager.default.createDirectory(atPath: cfgDir, withIntermediateDirectories: true)
-    let enc = JSONEncoder()
-    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-    if let d = try? enc.encode(c) {
-        try? d.write(to: URL(fileURLWithPath: cfgPath))
-    }
+struct TaskInfo: Decodable {
+    let id: String
+    let job_name: String?
+    let label: String?
+    let cmd: String
+    let status: String
+    let node_name: String?
+    let created_at: Int64
+    let started_at: Int64?
+    let finished_at: Int64?
+    let duration_ms: Int64?
 }
 
-private func defaultName() -> String {
-    let h = ProcessInfo.processInfo.hostName
-    return h.isEmpty ? "my-mac" : h
+struct StatsInfo: Decodable {
+    let nodes: Int
+    let online_nodes: Int
+    let total_cores: Int
+    let total_slots: Int
+    let running: Int
+    let pending: Int
+    let done: Int
+    let failed: Int
+    let active_jobs: Int
 }
 
-private func trimSlash(_ s: String) -> String {
-    var out = s.trimmingCharacters(in: .whitespacesAndNewlines)
-    while out.hasSuffix("/") { out.removeLast() }
-    return out
+struct ClusterInfo: Decodable {
+    let role: String
+    let node_id: String
+    let leader_id: String?
+    let leader_url: String?
+    let leader_name: String?
+    let peers: Int
+}
+
+struct StateResponse: Decodable {
+    let now: Int64
+    let version: String
+    let nodes: [NodeInfo]
+    let jobs: [JobInfo]
+    let tasks: [TaskInfo]
+    let stats: StatsInfo
+    let cluster: ClusterInfo?
 }
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let masterPort = 7979
+    let stateDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cshare")
+    let logPath: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cshare/app.log")
+
     var statusItem: NSStatusItem!
-    var menu: NSMenu!
-    var stateItem: NSMenuItem!
-    var detailItem: NSMenuItem!
-    var dashboardItem: NSMenuItem!
-    var logItem: NSMenuItem!
-    var toggleItem: NSMenuItem!
-    var settingsItem: NSMenuItem!
+    var timer: Timer?
+    var masterProc: Process?
+    var state: StateResponse?
+    var serverUp = false
+    var refreshing = false
+    var isMenuOpen = false
+    var lanIP: String?
+    var logFileHandle: FileHandle?
 
-    var config = Config()
-    var agentProc: Process?
-    var pollTimer: Timer?
-    var signalSources: [DispatchSourceSignal] = []
-    var lastOnline = false
-    var lastErr: String?
-    var snapshotDetail = ""
+    // MARK: lifecycle
 
-    // 被 kill / Ctrl-C 时也优雅退出，避免留下孤儿 agent 进程
-    func installSignalHandlers() {
-        for sig in [SIGTERM, SIGINT, SIGHUP] {
-            signal(sig, SIG_IGN)
-            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            src.setEventHandler { [weak self] in
-                self?.stopAgent()
-                exit(0)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        lanIP = Self.localIPv4("en0")
+        setupStatusItem()
+        setupSignalHandling()
+
+        // First probe: if no master is listening, start our own.
+        refresh {
+            if !self.serverUp && self.masterProc == nil {
+                self.startMaster()
             }
-            src.resume()
-            signalSources.append(src)
+        }
+
+        timer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            self?.refresh()
         }
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        // 单实例：再次双击只把已有实例拉到前台
-        if let bid = Bundle.main.bundleIdentifier {
-            let me = ProcessInfo.processInfo.processIdentifier
-            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
-                .filter { $0.processIdentifier != me }
-            if let other = others.first {
-                other.activate(options: [])
-                NSApp.terminate(nil)
-                return
-            }
-        }
-
-        installSignalHandlers()
-
-        config = loadConfig()
-        if config.name.isEmpty { config.name = defaultName() }
-
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "cshare")
-        statusItem.button?.image?.isTemplate = true
-        statusItem.button?.toolTip = "cshare 算力共享"
-
-        buildMenu()
-        refreshUI()
-
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.fetchState()
-        }
-        if let t = pollTimer {
-            RunLoop.main.add(t, forMode: .common)
-        }
-
-        if config.master.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.showSettings(firstRun: true)
-            }
-        } else {
-            startAgent()
-        }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        stopMasterSync()
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        stopAgent()
+        try? logFileHandle?.close()
     }
 
-    // MARK: 菜单
+    // MARK: setup
 
-    func buildMenu() {
-        menu = NSMenu()
-        stateItem = NSMenuItem(title: "状态", action: nil, keyEquivalent: "")
-        stateItem.isEnabled = false
-        menu.addItem(stateItem)
-
-        detailItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        detailItem.isEnabled = false
-        menu.addItem(detailItem)
-        menu.addItem(.separator())
-
-        dashboardItem = NSMenuItem(title: "打开看板", action: #selector(openDashboard), keyEquivalent: "d")
-        dashboardItem.target = self
-        menu.addItem(dashboardItem)
-
-        logItem = NSMenuItem(title: "打开节点日志", action: #selector(openLog), keyEquivalent: "l")
-        logItem.target = self
-        menu.addItem(logItem)
-
-        toggleItem = NSMenuItem(title: "启动节点", action: #selector(toggleAgent), keyEquivalent: "t")
-        toggleItem.target = self
-        menu.addItem(toggleItem)
-
-        settingsItem = NSMenuItem(title: "设置…", action: #selector(showSettingsAction), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(title: "退出 cshare", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
+    func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = statusItem.button {
+            button.image = Self.makeStatusIcon()
+            button.imagePosition = .imageOnly
+            button.toolTip = "cshare"
+            button.appearsDisabled = true
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
         statusItem.menu = menu
+        rebuildMenu()
     }
 
-    private func attr(_ s: String, bold: Bool) -> NSAttributedString {
-        NSAttributedString(string: s, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: bold ? .semibold : .regular),
-            .foregroundColor: NSColor.labelColor,
-        ])
+    func setupSignalHandling() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        for sig in [SIGTERM, SIGINT] {
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            signalSources.append(source)
+        }
     }
 
-    func refreshUI() {
-        let hasMaster = !config.master.isEmpty
-        let running = agentProc != nil
+    var signalSources: [DispatchSourceSignal] = []
 
-        if !hasMaster {
-            stateItem.attributedTitle = attr("● 未配置", bold: true)
-            detailItem.attributedTitle = attr("点「设置…」填 master 地址（例 http://192.168.1.20:7979）", bold: false)
-        } else if !running {
-            stateItem.attributedTitle = attr("● 本机节点未启动", bold: true)
-            detailItem.attributedTitle = attr("master: \(config.master)", bold: false)
-        } else if let err = lastErr {
-            stateItem.attributedTitle = attr("● 连不上 master，重试中…", bold: true)
-            snapshotDetail = "\(err)"
-            detailItem.attributedTitle = attr("master: \(config.master) · \(snapshotDetail)", bold: false)
-        } else if lastOnline {
-            stateItem.attributedTitle = attr("● 在线 · \(config.name)", bold: true)
-            detailItem.attributedTitle = attr(snapshotDetail, bold: false)
-        } else {
-            stateItem.attributedTitle = attr("● 启动中，等待 master…", bold: true)
-            detailItem.attributedTitle = attr("master: \(config.master)", bold: false)
-            snapshotDetail = ""
+    // MARK: networking
+
+    func refresh(completion: (() -> Void)? = nil) {
+        if refreshing { completion?(); return }
+        refreshing = true
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.0
+        cfg.timeoutIntervalForResource = 2.5
+        let session = URLSession(configuration: cfg)
+
+        guard let healthURL = URL(string: "http://127.0.0.1:\(masterPort)/api/health") else {
+            refreshing = false; completion?(); return
         }
-
-        toggleItem.title = running ? "停止节点" : "启动节点"
-        toggleItem.isEnabled = hasMaster
-        dashboardItem.isEnabled = hasMaster
-        settingsItem.title = hasMaster ? "设置…" : "设置…（尚未配置 master）"
-
-        let iconName = (running && lastOnline) ? "cpu.fill" : "cpu"
-        statusItem.button?.image = NSImage(systemSymbolName: iconName, accessibilityDescription: "cshare")
-        statusItem.button?.image?.isTemplate = true
-    }
-
-    // MARK: agent 进程
-
-    func startAgent() {
-        guard !config.master.isEmpty else { return }
-        if agentProc != nil { return }
-        guard let res = Bundle.main.resourcePath else { return }
-        let cli = (res as NSString).appendingPathComponent("cshare-cli")
-        guard FileManager.default.isExecutableFile(atPath: cli) else {
-            lastErr = "缺少内置 cshare-cli"
-            refreshUI()
-            return
-        }
-
-        let fm = FileManager.default
-        try? fm.createDirectory(atPath: (logPath as NSString).deletingLastPathComponent,
-                                withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: logPath) {
-            fm.createFile(atPath: logPath, contents: nil)
-        }
-        guard let fh = FileHandle(forWritingAtPath: logPath) else {
-            lastErr = "无法写日志 \(logPath)"
-            refreshUI()
-            return
-        }
-        fh.seekToEndOfFile()
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        if let banner = "\n===== \(stamp) 启动节点 \(config.name) → \(config.master) =====\n".data(using: .utf8) {
-            fh.write(banner)
-        }
-
-        var args = ["agent", "--master", config.master, "--name", config.name]
-        if !config.token.isEmpty { args += ["--token", config.token] }
-        if config.slots > 0 { args += ["--slots", String(config.slots)] }
-
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: cli)
-        p.arguments = args
-        p.standardOutput = fh
-        p.standardError = fh
-        p.terminationHandler = { [weak self] proc in
-            DispatchQueue.main.async {
-                guard let self = self, self.agentProc === proc else { return }
-                self.agentProc = nil
-                self.lastOnline = false
-                self.lastErr = "节点进程已退出（退出码 \(proc.terminationStatus)），详见日志"
-                self.refreshUI()
-            }
-        }
-
-        do {
-            try p.run()
-        } catch {
-            lastErr = "启动节点失败: \(error.localizedDescription)"
-            refreshUI()
-            return
-        }
-        agentProc = p
-        lastErr = nil
-        lastOnline = false
-        refreshUI()
-        fetchState()
-    }
-
-    func stopAgent() {
-        guard let p = agentProc else { return }
-        agentProc = nil
-        p.terminationHandler = nil
-        p.terminate()
-        lastOnline = false
-        lastErr = nil
-        snapshotDetail = ""
-        refreshUI()
-    }
-
-    // MARK: 状态轮询
-
-    func fetchState() {
-        guard agentProc != nil, !config.master.isEmpty else { return }
-        var comps = URLComponents(string: config.master + "/api/state")
-        comps?.queryItems = nil
-        guard let url = comps?.url else { return }
-
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 2.5
-        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        if !config.token.isEmpty {
-            req.setValue(config.token, forHTTPHeaderField: "X-CShare-Token")
-        }
-
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        session.dataTask(with: healthURL) { [weak self] data, resp, err in
             guard let self = self else { return }
-            var online = false
-            var newErr: String? = nil
-            var detail = ""
-
-            if let e = err {
-                newErr = e.localizedDescription
-            } else if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-                newErr = "口令错误（401）"
-            } else if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-                newErr = "HTTP \(http.statusCode)"
-            } else if let d = data,
-                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                      let nodes = obj["nodes"] as? [[String: Any]] {
-                let now = (obj["now"] as? NSNumber)?.doubleValue ?? 0
-                for n in nodes {
-                    let nm = n["name"] as? String ?? ""
-                    if nm != self.config.name { continue }
-                    let lastSeen = (n["last_seen"] as? NSNumber)?.doubleValue ?? 0
-                    if now - lastSeen <= 30_000 { online = true }
-                    let running = n["running"] as? Int ?? 0
-                    let slots = n["slots"] as? Int ?? 0
-                    let pool = n["pool"] as? String ?? ""
-                    let cpu = (n["cpu_usage"] as? NSNumber)?.doubleValue ?? 0
-                    detail = "\(pool) · 槽位 \(running)/\(slots) · CPU \(Int(cpu))%"
-                    break
+            let ok = err == nil && (resp as? HTTPURLResponse)?.statusCode == 200
+            if !ok {
+                session.invalidateAndCancel()
+                DispatchQueue.main.async {
+                    self.serverUp = false
+                    self.state = nil
+                    self.finishRefresh()
+                    completion?()
                 }
-            } else {
-                newErr = "响应格式不对"
+                return
             }
-
-            DispatchQueue.main.async {
-                self.lastErr = newErr
-                self.lastOnline = online
-                if !detail.isEmpty { self.snapshotDetail = detail }
-                self.refreshUI()
+            guard let stateURL = URL(string: "http://127.0.0.1:\(self.masterPort)/api/state") else {
+                session.invalidateAndCancel()
+                DispatchQueue.main.async { self.serverUp = true; self.state = nil; self.finishRefresh(); completion?() }
+                return
             }
+            let req = URLRequest(url: stateURL)
+            session.dataTask(with: req) { data2, resp2, err2 in
+                session.invalidateAndCancel()
+                var parsed: StateResponse?
+                if err2 == nil, let d = data2, (resp2 as? HTTPURLResponse)?.statusCode == 200 {
+                    do {
+                        parsed = try JSONDecoder().decode(StateResponse.self, from: d)
+                    } catch {
+                        NSLog("cshare topbar: state decode failed: %@", String(describing: error))
+                    }
+                }
+                DispatchQueue.main.async {
+                    self.serverUp = true
+                    self.state = parsed
+                    self.finishRefresh()
+                    completion?()
+                }
+            }.resume()
         }.resume()
     }
 
-    // MARK: 动作
+    func finishRefresh() {
+        refreshing = false
+        updateStatusButton()
+        if isMenuOpen {
+            rebuildMenu()
+        }
+    }
 
-    @objc func toggleAgent() {
-        if agentProc == nil {
-            if config.master.isEmpty {
-                showSettings(firstRun: true)
-                return
-            }
-            startAgent()
+    var roleText: String? {
+        guard let c = state?.cluster, !c.role.isEmpty else { return nil }
+        switch c.role {
+        case "leader":
+            return "本机 leader · 统一调度（对端 \(c.peers) 个）"
+        case "follower":
+            return "follower → " + (c.leader_name?.isEmpty == false ? c.leader_name! : (c.leader_url ?? "leader"))
+        default:
+            return "正在选举 leader…"
+        }
+    }
+
+    func updateStatusButton() {
+        guard let button = statusItem?.button else { return }
+        button.appearsDisabled = !(serverUp || masterProc != nil)
+        if let st = state {
+            var tip = "cshare \(st.version) · master 运行中"
+            if let role = roleText { tip += "\n" + role }
+            tip += "\n在线节点 \(st.stats.online_nodes)/\(st.stats.nodes) · 运行 \(st.stats.running) · 排队 \(st.stats.pending)"
+            if let ip = lanIP { tip += "\nhttp://\(ip):\(masterPort)" }
+            button.toolTip = tip
+            let busy = st.stats.running + st.stats.pending
+            button.title = busy > 0 ? " \(busy)" : ""
+            button.imagePosition = busy > 0 ? .imageLeading : .imageOnly
+        } else if serverUp {
+            button.toolTip = "cshare · master 运行中（无法读取状态）"
+            button.title = ""
+            button.imagePosition = .imageOnly
+        } else if masterProc != nil {
+            button.toolTip = "cshare · master 启动中…"
+            button.title = ""
+            button.imagePosition = .imageOnly
         } else {
-            stopAgent()
+            button.toolTip = "cshare · master 未运行"
+            button.title = ""
+            button.imagePosition = .imageOnly
         }
     }
 
-    @objc func openDashboard() {
-        guard !config.master.isEmpty else { return }
-        var s = config.master + "/"
-        if !config.token.isEmpty {
-            let enc = config.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.token
-            s += "?token=" + enc
+    // MARK: master process control
+
+    func startMaster() {
+        guard masterProc == nil else { return }
+        guard let res = Bundle.main.resourceURL else { return }
+        let bin = res.appendingPathComponent("cshare")
+        guard FileManager.default.isExecutableFile(atPath: bin.path) else {
+            NSLog("cshare binary not found at %@", bin.path)
+            return
         }
-        if let u = URL(string: s) {
-            NSWorkspace.shared.open(u)
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = ["master"]
+        if logFileHandle == nil {
+            FileManager.default.createFile(atPath: logPath.path, contents: nil)
+            logFileHandle = try? FileHandle(forWritingTo: logPath)
+            _ = try? logFileHandle?.seekToEnd()
+        }
+        if let fh = logFileHandle {
+            p.standardOutput = fh
+            p.standardError = fh
+        } else {
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+        }
+        p.standardInput = FileHandle.nullDevice
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if self.masterProc === proc {
+                    self.masterProc = nil
+                    self.serverUp = false
+                    self.state = nil
+                    self.updateStatusButton()
+                    self.refresh()
+                }
+            }
+        }
+        do {
+            try p.run()
+            masterProc = p
+            updateStatusButton()
+            if isMenuOpen { rebuildMenu() }
+            // give the HTTP server a brief moment, then probe state
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.refresh()
+            }
+        } catch {
+            NSLog("failed to start cshare master: %@", String(describing: error))
         }
     }
 
-    @objc func openLog() {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: logPath) {
-            try? fm.createDirectory(atPath: (logPath as NSString).deletingLastPathComponent,
-                                    withIntermediateDirectories: true)
-            fm.createFile(atPath: logPath, contents: nil)
+    func stopMaster() {
+        guard let p = masterProc, p.isRunning else { return }
+        p.terminate()
+    }
+
+    func stopMasterSync() {
+        guard let p = masterProc, p.isRunning else { return }
+        p.terminate()
+        var waited = 0
+        while p.isRunning && waited < 20 {
+            usleep(50_000)
+            waited += 1
         }
-        NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+        if p.isRunning {
+            kill(p.processIdentifier, SIGKILL)
+        }
+        masterProc = nil
     }
 
-    @objc func showSettingsAction() {
-        showSettings(firstRun: false)
+    // MARK: menu
+
+    func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+        refresh()
+        rebuildMenu()
     }
 
-    @objc func quitApp() {
-        stopAgent()
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+    }
+
+    @discardableResult
+    func addItem(_ menu: NSMenu, _ title: String, symbol: String? = nil,
+                 action: Selector? = nil, key: String = "", enabled: Bool = true,
+                 modifiers: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+        let it = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        it.target = action == nil ? nil : self
+        it.isEnabled = enabled
+        if !key.isEmpty {
+            it.keyEquivalentModifierMask = modifiers
+        }
+        if let sym = symbol, let img = NSImage(systemSymbolName: sym, accessibilityDescription: nil) {
+            img.isTemplate = true
+            it.image = img
+        }
+        menu.addItem(it)
+        return it
+    }
+
+    func rebuildMenu() {
+        guard let menu = statusItem?.menu else { return }
+        menu.removeAllItems()
+
+        // --- status header ---
+        if let st = state {
+            let running = serverUp
+            let title = running ? "cshare master 运行中 · v\(st.version)" : "cshare master 启动中…"
+            addItem(menu, title, symbol: running ? "play.circle.fill" : "ellipsis.circle", enabled: false)
+            if let role = roleText {
+                addItem(menu, role, symbol: state?.cluster?.role == "leader" ? "crown" : "arrow.triangle.branch", enabled: false)
+            }
+            let s = st.stats
+            addItem(menu, "在线节点 \(s.online_nodes)/\(s.nodes) · 运行 \(s.running) · 排队 \(s.pending) · 完成 \(s.done)",
+                    symbol: "chart.bar", enabled: false)
+        } else if serverUp {
+            addItem(menu, "cshare master 运行中（外部进程）", symbol: "play.circle.fill", enabled: false)
+            addItem(menu, "无法读取状态", symbol: "exclamationmark.triangle", enabled: false)
+        } else if masterProc != nil {
+            addItem(menu, "cshare master 启动中…", symbol: "ellipsis.circle", enabled: false)
+        } else {
+            addItem(menu, "cshare master 未运行", symbol: "stop.circle", enabled: false)
+        }
+        menu.addItem(.separator())
+
+        // --- dashboard ---
+        addItem(menu, "打开控制台", symbol: "globe", action: #selector(openDashboardAction), key: "o", enabled: serverUp)
+        addItem(menu, "复制控制台地址", symbol: "link", action: #selector(copyURL), enabled: serverUp)
+        menu.addItem(.separator())
+
+        // --- nodes submenu ---
+        let nodes = state?.nodes ?? []
+        let nodesItem = NSMenuItem(title: "节点（\(nodes.count)）", action: nil, keyEquivalent: "")
+        if let img = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil) {
+            img.isTemplate = true
+            nodesItem.image = img
+        }
+        let nodesMenu = NSMenu()
+        nodesMenu.autoenablesItems = false
+        if nodes.isEmpty {
+            let empty = NSMenuItem(title: "暂无节点", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            nodesMenu.addItem(empty)
+        } else {
+            let nowMS = state?.now ?? Int64(Date().timeIntervalSince1970 * 1000)
+            for n in nodes.sorted(by: { $0.name < $1.name }) {
+                let online = nowMS - n.last_seen < 15_000
+                let memPct = n.mem_total > 0 ? Int(Double(n.mem_used) / Double(n.mem_total) * 100.0) : 0
+                let title = "\(online ? "●" : "○") \(n.name)  \(n.cores)核/\(n.slots)槽  运行 \(n.running)  CPU \(Int(n.cpu_usage))%  内存 \(memPct)%"
+                let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                it.isEnabled = false
+                it.toolTip = "pool: \(n.pool)"
+                nodesMenu.addItem(it)
+            }
+        }
+        nodesItem.submenu = nodesMenu
+        nodesItem.isEnabled = true
+        menu.addItem(nodesItem)
+
+        // --- tasks submenu ---
+        let tasks = (state?.tasks ?? []).sorted { $0.created_at > $1.created_at }
+        let tasksItem = NSMenuItem(title: "最近任务（\(tasks.count)）", action: nil, keyEquivalent: "")
+        if let img = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: nil) {
+            img.isTemplate = true
+            tasksItem.image = img
+        }
+        let tasksMenu = NSMenu()
+        tasksMenu.autoenablesItems = false
+        if tasks.isEmpty {
+            let empty = NSMenuItem(title: "暂无任务", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            tasksMenu.addItem(empty)
+        } else {
+            for t in tasks.prefix(15) {
+                let it = NSMenuItem(title: Self.taskTitle(t, nowMS: state?.now ?? 0), action: nil, keyEquivalent: "")
+                it.isEnabled = false
+                it.toolTip = t.cmd
+                tasksMenu.addItem(it)
+            }
+        }
+        tasksItem.submenu = tasksMenu
+        tasksItem.isEnabled = true
+        menu.addItem(tasksItem)
+        menu.addItem(.separator())
+
+        // --- master control ---
+        let canStart = !serverUp && masterProc == nil
+        let canStop = masterProc != nil
+        addItem(menu, masterProc != nil ? "停止 master" : "启动 master",
+                symbol: masterProc != nil ? "stop.fill" : "play.fill",
+                action: masterProc != nil ? #selector(stopMasterAction) : #selector(startMasterAction),
+                enabled: masterProc != nil || canStart)
+        addItem(menu, "重启 master", symbol: "arrow.clockwise", action: #selector(restartMasterAction), enabled: canStop)
+        addItem(menu, "打开日志", symbol: "doc.text", action: #selector(openLogAction),
+                enabled: FileManager.default.fileExists(atPath: logPath.path))
+        menu.addItem(.separator())
+
+        addItem(menu, "刷新", symbol: "arrow.triangle.2.circlepath", action: #selector(refreshAction), key: "r")
+        menu.addItem(.separator())
+        addItem(menu, "退出程序", symbol: "power", action: #selector(quitAction), key: "q")
+    }
+
+    static func taskTitle(_ t: TaskInfo, nowMS: Int64) -> String {
+        let icon: String
+        let statusZh: String
+        switch t.status {
+        case "running":
+            icon = "▶"; statusZh = "运行中"
+        case "pending":
+            icon = "○"; statusZh = "排队中"
+        case "done":
+            icon = "✓"; statusZh = "完成"
+        case "failed":
+            icon = "✗"; statusZh = "失败"
+        case "timeout":
+            icon = "⏱"; statusZh = "超时"
+        case "canceled":
+            icon = "⊘"; statusZh = "已取消"
+        case "lost":
+            icon = "⚠"; statusZh = "节点失联"
+        default:
+            icon = "·"; statusZh = t.status
+        }
+        var name = (t.label?.isEmpty == false ? t.label! : (t.job_name?.isEmpty == false ? t.job_name! : t.cmd))
+        if name.count > 28 {
+            name = String(name.prefix(27)) + "…"
+        }
+        var ms: Int64 = t.duration_ms ?? 0
+        if t.status == "running", let started = t.started_at, started > 0, nowMS > 0 {
+            ms = nowMS - started
+        }
+        let dur = ms > 0 ? " · \(Self.formatDuration(ms))" : ""
+        let showNode = t.status == "running" || t.status == "done" || t.status == "failed" || t.status == "timeout"
+        let nn = t.node_name ?? ""
+        let nodePart = (showNode && !nn.isEmpty) ? " · \(nn)" : ""
+        return "\(icon) \(name) · \(statusZh)\(nodePart)\(dur)"
+    }
+
+    static func formatDuration(_ ms: Int64) -> String {
+        let s = Double(ms) / 1000.0
+        if s < 60 { return String(format: "%.1fs", s) }
+        if s < 3600 { return String(format: "%dm%02ds", Int(s) / 60, Int(s) % 60) }
+        return String(format: "%dh%02dm", Int(s) / 3600, (Int(s) % 3600) / 60)
+    }
+
+    // MARK: actions
+
+    var dashboardURL: URL? {
+        URL(string: "http://127.0.0.1:\(masterPort)/")
+    }
+
+    var lanDashboardURL: URL? {
+        guard let ip = lanIP, !ip.isEmpty else { return dashboardURL }
+        return URL(string: "http://\(ip):\(masterPort)/")
+    }
+
+    @objc func openDashboardAction() {
+        guard serverUp, let u = dashboardURL else { return }
+        NSWorkspace.shared.open(u)
+    }
+
+    @objc func copyURL() {
+        guard serverUp, let u = lanDashboardURL ?? dashboardURL else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(u.absoluteString, forType: .string)
+    }
+
+    @objc func startMasterAction() {
+        startMaster()
+    }
+
+    @objc func stopMasterAction() {
+        stopMaster()
+    }
+
+    @objc func restartMasterAction() {
+        guard masterProc != nil else { return }
+        stopMaster()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.startMaster()
+        }
+    }
+
+    @objc func refreshAction() {
+        refresh()
+    }
+
+    @objc func openLogAction() {
+        if FileManager.default.fileExists(atPath: logPath.path) {
+            NSWorkspace.shared.open(logPath)
+        }
+    }
+
+    @objc func quitAction() {
         NSApp.terminate(nil)
     }
 
-    // MARK: 设置弹窗
+    // MARK: drawing helpers
 
-    func showSettings(firstRun: Bool) {
-        let alert = NSAlert()
-        alert.messageText = "cshare 节点设置"
-        alert.informativeText = "把本机作为工作节点接入局域网算力池（master 所在机器通常是常开的 Mac mini）。\n填好保存即自动启动节点；master 留空则只保存不启动。"
-        alert.addButton(withTitle: "保存并应用")
-        alert.addButton(withTitle: "取消")
-
-        let w: CGFloat = 430
-        let h: CGFloat = 152
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-
-        func row(_ label: String, _ field: NSTextField, _ y: CGFloat) {
-            let l = NSTextField(labelWithString: label)
-            l.font = NSFont.systemFont(ofSize: 13)
-            l.alignment = .right
-            l.frame = NSRect(x: 0, y: y + 2, width: 96, height: 18)
-            field.frame = NSRect(x: 104, y: y, width: w - 104, height: 24)
-            view.addSubview(l)
-            view.addSubview(field)
+    static func makeStatusIcon() -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            NSColor.black.setStroke()
+            let center = NSPoint(x: 9, y: 9)
+            let outers = [NSPoint(x: 4.2, y: 13.6), NSPoint(x: 13.8, y: 13.6), NSPoint(x: 9, y: 4.0)]
+            for p in outers {
+                let line = NSBezierPath()
+                line.move(to: center)
+                line.line(to: p)
+                line.lineWidth = 1.5
+                line.stroke()
+            }
+            let hub = NSBezierPath(ovalIn: NSRect(x: center.x - 4.2, y: center.y - 4.2, width: 8.4, height: 8.4))
+            hub.lineWidth = 1.7
+            hub.stroke()
+            for p in outers {
+                let ring = NSBezierPath(ovalIn: NSRect(x: p.x - 2.1, y: p.y - 2.1, width: 4.2, height: 4.2))
+                ring.lineWidth = 1.5
+                ring.stroke()
+            }
+            return true
         }
+        img.isTemplate = true
+        return img
+    }
 
-        let masterField = NSTextField(string: config.master)
-        masterField.placeholderString = "http://192.168.1.20:7979"
-        let tokenField = NSTextField(string: config.token)
-        tokenField.placeholderString = "集群口令（master 启动时的 --token）"
-        let nameField = NSTextField(string: config.name)
-        nameField.placeholderString = "节点名，如 my-mac"
-        let slotsField = NSTextField(string: config.slots > 0 ? String(config.slots) : "")
-        slotsField.placeholderString = "0 或留空 = 自动（核数-1）；填 4 = 全核"
+    // MARK: utils
 
-        row("Master 地址", masterField, 118)
-        row("口令 Token", tokenField, 85)
-        row("节点名称", nameField, 52)
-        row("并发槽位", slotsField, 19)
-        alert.accessoryView = view
-
-        NSApp.activate(ignoringOtherApps: true)
-        let resp = alert.runModal()
-        guard resp == .alertFirstButtonReturn else { return }
-
-        var c = config
-        c.master = trimSlash(masterField.stringValue)
-        c.token = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nm = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        c.name = nm.isEmpty ? defaultName() : nm
-        c.slots = Int(slotsField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        if c.slots < 0 { c.slots = 0 }
-        config = c
-        saveConfig(c)
-        stopAgent()
-        if !config.master.isEmpty { startAgent() }
-        refreshUI()
+    static func localIPv4(_ iface: String) -> String? {
+        var addrList: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrList) == 0, let first = addrList else { return nil }
+        defer { freeifaddrs(addrList) }
+        var result: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = ptr {
+            let ifa = p.pointee
+            if let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+               String(cString: ifa.ifa_name) == iface {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if !ip.hasPrefix("169.254") {
+                        result = ip
+                        break
+                    }
+                }
+            }
+            ptr = ifa.ifa_next
+        }
+        return result
     }
 }
 
-// MARK: - 启动
+// MARK: - Entry point
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
 let delegate = AppDelegate()
 app.delegate = delegate
+app.setActivationPolicy(.accessory)
 app.run()

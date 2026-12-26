@@ -41,7 +41,7 @@
 
 ### 1.4 当前状态、未完成项与待办
 
-- **生产集群**：三节点 `yms-Mac-mini`（darwin-arm64，8 槽，leader 常驻，`~/Applications/cshare-topbar.app`）、`guoymdeMacBook-Pro`（darwin-amd64，4 槽，`/Applications/cshare-topbar.app`）、`DESKTOP-CEFTFI2`（windows-amd64，12 槽，`%LOCALAPPDATA%\Programs\cshare` + 面板），均为 **v0.8.3**。
+- **生产集群**：三节点 `yms-Mac-mini`（darwin-arm64，8 槽，`~/Applications/cshare-topbar.app`）、`guoymdeMacBook-Pro`（darwin-amd64，4 槽，`/Applications/cshare-topbar.app`）、`DESKTOP-CEFTFI2`（windows-amd64，12 槽，`%LOCALAPPDATA%\Programs\cshare` + 面板），均为 **v0.8.5**。leader 不固定：节点自升级（exec 重启）或故障后会重新选举，当前 leader 可用 `cshare status` / `/api/state` 的 `cluster` 查看。
 - **未做/可继续做的增强**（用户提过或已知缺口，动手前先和用户确认）：
   1. 运行中任务的远程取消/kill（`cshare cancel` 目前只取消排队中的任务，运行中的会跑完）。
   2. 看板失败批次/任务的「重试」按钮（现只有自动重试 + CLI `cshare retry`）。
@@ -154,7 +154,7 @@ GOOS=windows GOARCH=amd64 go build -trimpath -o dist/cshare-panel.exe ./winapp
 ## 4. 关键不变量与实现注意点
 
 - **重试语义**：`TaskSpec.Retries`（`json:"retries"`，上限 20）；`Task.FailedNodes`（`json:"-"`，仅内存）；`Attempts` 每次 `Pull` 递增；failed/timeout 且 `Attempts <= Retries` 时重新入队并清空上次 node/时间/产物（保留最后一次 stdout/stderr/error/exitCode 供查看）；`Pull` 中若 `failedOnNode` 且存在其他在线空闲匹配节点则跳过本节点；没有其他节点时原节点可重试；节点失联重排上限 `max(2, 1+Retries)`。超过重试上限才落终态并打印 `任务结束`。
-- **升级调度**：`attempt` 是基于时间的单调值，agent 忽略陈旧/重复 attempt；master 在心跳响应中重发未完成指令，收到 active 状态后不重发；`failed`/`done` 后停止；节点重新注册且版本等于目标即标记完成。**leader 自身节点必须等其他同轮目标 done/failed（或等待 60s）才下发升级**（`selfUpgradeReadyLocked`），否则 leader 先重启会丢内存升级表并触发重选。
+- **升级调度**：`attempt` 是基于时间的单调值，agent 忽略陈旧/重复 attempt；master 在心跳响应中重发未完成指令，收到 active 状态后不重发；`failed`/`done` 后停止；节点重新注册且版本等于目标即标记完成。**不隐式降级**：`StartUpgrade` 跳过当前版本高于目标的节点（`--force` 才允许强制），看板/`--check` 也只在已发布版本更新时显示「可升级」——升级清单只存在当时接收发布的 leader 磁盘上，leader 故障切换后新 leader 可能还留着旧版本清单。**leader 自身节点必须等其他同轮目标 done/failed（或等待 60s）才下发升级**（`selfUpgradeReadyLocked`），否则 leader 先重启会丢内存升级表并触发重选。
 - **升级文件**：下载到 `<workdir>/upgrade/cshare.new[.exe]`，sha256 校验；标记 `<workdir>/upgrade/pending.json`；备份 Unix `<workdir>/upgrade/cshare.bak[.ext]` / Windows `<exe>.bak`；Unix 写 `<exe>.upgrade.tmp` 后 rename 并 `syscall.Exec`（包在 `.app` 内会 `codesign --force --deep --sign -`）；Windows 若 `CSHARE_PANEL=1` 写 `<exe>.upgrade` 后返回由面板重启，否则拉起新进程退出旧进程。新进程注册成功后 `cleanupAfterUpgrade` 核对版本再删备份（失败 20×500ms 重试，仍失败留待下次启动）。
 - **协议兼容**：`proto.go` 新字段一律 `omitempty`，不改已有 JSON 名称/语义；`StateView` 大结构同时服务看板/CLI/Windows 面板。
 - **看板**：所有 DOM 用 `esc()` 防注入；轮询 `/api/state`（2s 级）与 `/api/logs?after=<seq>`（1.5s）需能容忍 503（选举中）；follower 代理透明。新增节点/任务字段时同步 `renderNodes`/`renderTasks`/抽屉与 `upgradeText`。

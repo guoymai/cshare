@@ -289,8 +289,13 @@ func showUpgradeStatus(ctx context.Context, c *client) error {
 		if ver == "" {
 			ver = "—"
 		}
-		if target != "" && ver != target && n.Upgrade == nil && online {
-			status = "可升级 → v" + target
+		if target != "" && n.Upgrade == nil && online {
+			switch proto.CompareVersions(ver, target) {
+			case -1:
+				status = "可升级 → v" + target
+			case 1:
+				status = "已高于已发布包 v" + target + "（无需升级）"
+			}
 		}
 		if !online {
 			status = dim("离线") + " · " + status

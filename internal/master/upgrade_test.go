@@ -233,3 +233,77 @@ func TestUpgradePublishDispatchAndFinish(t *testing.T) {
 	}
 	_ = win
 }
+
+func TestStartUpgradeSkipsDowngradeUnlessForced(t *testing.T) {
+	s, err := New(Config{DataDir: t.TempDir(), Worker: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := func(name, ver string) {
+		rec := doReq(t, s, "POST", "/api/agent/register", "127.0.0.1:1", proto.Node{ID: name, Name: name, OS: "darwin", Arch: "arm64", Version: ver})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	reg("node-new", "0.9.0")
+	reg("node-old", "0.7.0")
+	bin := []byte("bin")
+	manifest := proto.UpgradeManifest{
+		Version: "0.8.5", Commit: "abc", BuildTime: "t",
+		Files: []proto.UpgradeFile{{OS: "darwin", Arch: "arm64", SHA256: shaHex(bin), Size: int64(len(bin)), Name: "cshare-darwin-arm64"}},
+	}
+	if rec := doReq(t, s, "PUT", "/api/upgrades/manifest", "127.0.0.1:1", manifest); rec.Code != http.StatusOK {
+		t.Fatalf("manifest: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRaw(t, s, "PUT", "/api/upgrades/0.8.5/darwin/arm64/bin", bin); rec.Code != http.StatusOK {
+		t.Fatalf("bin: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := doReq(t, s, "POST", "/api/upgrade/start", "127.0.0.1:1", proto.UpgradeStartReq{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp proto.UpgradeStartResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Targets) != 1 || resp.Targets[0].Name != "node-old" {
+		t.Fatalf("targets = %+v, want only node-old", resp.Targets)
+	}
+	if len(resp.Skipped) != 1 || resp.Skipped[0].Name != "node-new" || !strings.Contains(resp.Skipped[0].Reason, "已高于已发布版本") {
+		t.Fatalf("skipped = %+v, want node-new downgrade skip", resp.Skipped)
+	}
+
+	// --force explicitly overrides the downgrade guard for the named node.
+	rec = doReq(t, s, "POST", "/api/upgrade/start", "127.0.0.1:1", proto.UpgradeStartReq{Nodes: []string{"node-new"}, Force: true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forced start: %d %s", rec.Code, rec.Body.String())
+	}
+	var forced proto.UpgradeStartResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &forced); err != nil {
+		t.Fatal(err)
+	}
+	if len(forced.Targets) != 1 || forced.Targets[0].Name != "node-new" || forced.Targets[0].To != "0.8.5" {
+		t.Fatalf("forced targets = %+v, want node-new -> 0.8.5", forced.Targets)
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"0.8.4", "0.8.3", 1},
+		{"0.8.4", "0.8.4", 0},
+		{"v0.9.0", "0.8.9", 1},
+		{"1.0", "0.99.99", 1},
+		{"0.8.4", "", 1},
+		{"", "0.1.0", -1},
+		{"", "", 0},
+		{"0.9.0-beta", "0.9.0", -1},
+	}
+	for _, c := range cases {
+		if got := proto.CompareVersions(c.a, c.b); got != c.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}

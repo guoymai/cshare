@@ -307,6 +307,12 @@ func (s *Store) StartUpgrade(req proto.UpgradeStartReq) (proto.UpgradeStartResp,
 			skip("已是最新版本 v" + version)
 			continue
 		}
+		// Never offer a downgrade implicitly: a new leader may still have an
+		// older published manifest until the next `cshare upgrade` publishes.
+		if proto.CompareVersions(n.Version, version) > 0 && !req.Force {
+			skip("节点版本 v" + n.Version + " 已高于已发布版本 v" + version + "（降级需 --force）")
+			continue
+		}
 		prev := s.upgrades[id]
 		if prev != nil && prev.Cmd.Version == version && isActiveUpgradeState(prev.State) && !req.Force {
 			skip("正在升级中")

@@ -1,15 +1,71 @@
 // Package proto defines the wire types shared by master, agent and CLI.
 package proto
 
-import "time"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
 
 // Version is the cshare build version. These are vars (not consts) so release
 // builds can stamp them via -ldflags "-X cshare/internal/proto.Version=...".
 var (
-	Version   = "0.8.4"
+	Version   = "0.8.5"
 	Commit    = ""
 	BuildTime = ""
 )
+
+// CompareVersions compares two dotted numeric versions ("0.8.4", "v1.2"),
+// ignoring any "-prerelease" suffix (a prerelease sorts before its release).
+// It returns -1 if a < b, 0 if equal and 1 if a > b. Empty versions sort lowest.
+func CompareVersions(a, b string) int {
+	parse := func(v string) (nums []int, pre bool) {
+		v = strings.TrimSpace(v)
+		v = strings.TrimPrefix(v, "v")
+		if i := strings.IndexByte(v, '-'); i >= 0 {
+			pre = true
+			v = v[:i]
+		}
+		for _, part := range strings.Split(v, ".") {
+			n, _ := strconv.Atoi(part)
+			nums = append(nums, n)
+		}
+		return nums, pre
+	}
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		if strings.TrimSpace(a) == strings.TrimSpace(b) {
+			return 0
+		}
+		if strings.TrimSpace(a) == "" {
+			return -1
+		}
+		return 1
+	}
+	an, apre := parse(a)
+	bn, bpre := parse(b)
+	for i := 0; i < len(an) || i < len(bn); i++ {
+		var x, y int
+		if i < len(an) {
+			x = an[i]
+		}
+		if i < len(bn) {
+			y = bn[i]
+		}
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	if apre != bpre {
+		if apre {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
 
 // Upgrade states reported by agents (and derived states kept by the master).
 const (

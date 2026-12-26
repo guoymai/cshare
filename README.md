@@ -197,11 +197,12 @@ cshare upgrade --check
 cshare upgrade --from-dir dist --publish-only
 ```
 
-- 版本号来自 `build.sh` 的 `CSHARE_VERSION`（默认 `0.8.4`）与 git short commit / 构建时间；`cshare version` 可查看。`cshare upgrade` 会把 `dist/manifest.json`（版本 + 各平台 sha256）和二进制上传到 leader 的 `<data>/upgrades/<version>/` 缓存，节点只经 leader 在局域网内下载（`GET /api/upgrades/{version}/{os}/{arch}/bin`），无需各节点能访问外网。
+- 版本号来自 `build.sh` 的 `CSHARE_VERSION`（默认 `0.8.5`）与 git short commit / 构建时间；`cshare version` 可查看。`cshare upgrade` 会把 `dist/manifest.json`（版本 + 各平台 sha256）和二进制上传到 leader 的 `<data>/upgrades/<version>/` 缓存，节点只经 leader 在局域网内下载（`GET /api/upgrades/{version}/{os}/{arch}/bin`），无需各节点能访问外网。
 - 下发通过心跳进行（`HeartbeatResp.upgrade`，带版本/尝试号/sha256/相对 URL）；节点状态（`pending` / `downloading` / `verifying` / `waiting` / `applying` / `failed` / `done`）随 `GET /api/state` 的 `nodes[].upgrade` 返回，看板节点卡片显示当前版本、可升级按钮与升级进度；顶部 `upgrade` 字段为已发布版本与已缓存平台。
 - 节点收到升级指令后：下载到 `<workdir>/upgrade/cshare.new` → 校验 sha256 → 停止拉取新任务并等待运行中的任务结束 → 替换并重启。应用前写 `<workdir>/upgrade/pending.json` 升级标记，并在 `<workdir>/upgrade/cshare.bak` 保留旧版本（Windows 为 exe 旁的 `.bak`）。
 - **平台差异**：macOS / Linux 用原子 rename 替换并 `syscall.Exec` 原地重启（PID 不变，菜单栏应用无感；若二进制在 `.app` 包内会自动 `codesign --force --deep --sign -` 重签）。Windows 把运行中的 exe 改名为 `.bak` 后换上新的：在管理面板（`CSHARE_PANEL=1`）下写入 `<exe>.upgrade` 标记由面板自动重启服务；独立运行则拉起新进程后退出旧进程。
 - **失败处理**：sha256 不匹配、下载失败等会记为 `failed` 并显示原因，重新执行 `cshare upgrade`（或看板点「重试」）会以新的尝试号重发；已是最新版本的节点自动跳过，`--force` 可强制重装。
+- **防误降级**：节点当前版本已高于 leader 上已发布的版本时（例如刚升级完、leader 切换到一台还保存着旧发布清单的机器），`cshare upgrade --check` 显示「已高于已发布包（无需升级）」，看板不再显示「可升级」按钮，`POST /api/upgrade/start` 也会跳过该节点；确需降级可在 CLI 加 `--force`。
 - **旧备份清理**：新进程启动并成功注册到 leader 后，读取升级记录确认当前版本等于目标版本，即删除旧版本备份、下载临时文件与升级标记并记录日志；删除失败（如旧进程尚未完全退出）会重试，仍失败则留到下次启动再试。
 - 注意：**首次**从还不认识升级协议的旧版本升级时，需要先手工替换一次（或走一次性任务），之后即可全自动升级；leader 重启（包括自升级）会丢失内存中的任务队列/批次历史（既有行为），升级完成后由所有节点重新注册恢复。
 - 测试：`internal/master/upgrade_test.go`（发布/校验/下发/失败重试/完成）、`internal/agent/upgrade_test.go`（成功后清理 bak、版本不符保留、过期尝试号忽略）。

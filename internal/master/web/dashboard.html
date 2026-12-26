@@ -573,6 +573,18 @@
     return u.state || '';
   }
 
+  // verCmp compares dotted numeric versions; <0 means a is older than b.
+  function verCmp(a, b) {
+    const pa = String(a || '').replace(/^v/, '').split(/[-.]/);
+    const pb = String(b || '').replace(/^v/, '').split(/[-.]/);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const x = parseInt(pa[i] || '0', 10) || 0;
+      const y = parseInt(pb[i] || '0', 10) || 0;
+      if (x !== y) return x < y ? -1 : 1;
+    }
+    return 0;
+  }
+
   function renderNodes(nodes, now) {
     const el = document.getElementById('nodes');
     const upTarget = (lastState && lastState.upgrade && lastState.upgrade.version) ? lastState.upgrade.version : '';
@@ -589,7 +601,7 @@
       const ver = n.version || '';
       const upg = n.upgrade || null;
       let upLine = '';
-      if (upTarget && ver && ver !== upTarget) {
+      if (upTarget && ver && verCmp(ver, upTarget) < 0) {
         if (upg && upg.version === upTarget) {
           const failed = upg.state === 'failed';
           upLine = '<div class="nup ' + (failed ? 'up-fail' : 'up-busy') + '">' +

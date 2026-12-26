@@ -416,6 +416,56 @@ func failedOnNode(t *proto.Task, nodeID string) bool {
 	return false
 }
 
+// preferFreshMS is how recently another node must have heartbeated to be
+// treated as a preferred (less loaded) target when spreading tasks.
+const preferFreshMS = 10_000
+
+// nodeOrderKey is the deterministic tie-break used when two idle nodes have the
+// same utilization; exactly one node wins each race so tasks do not ping-pong.
+func nodeOrderKey(n *proto.Node) string {
+	return n.Name + "\x00" + n.ID
+}
+
+// shouldDeferLocked reports whether this pending task had better go to another
+// idle node matching the pool. Pull is first-come-first-served, so without
+// this one fast machine with many free slots can grab every queued task while
+// the rest of the cluster sits idle. A node defers when another eligible node
+// (online, free slot, not upgrading, and allowed to take this task) is less
+// utilized (running/slots), or equally utilized with a smaller tie-break key.
+func (s *Store) shouldDeferLocked(n *proto.Node, t *proto.Task, runningByNode map[string]int, now int64) bool {
+	mySlots := s.effectiveSlotsLocked(n)
+	if mySlots <= 0 {
+		return false
+	}
+	myUtil := float64(runningByNode[n.ID]) / float64(mySlots)
+	myKey := nodeOrderKey(n)
+	for id, other := range s.nodes {
+		if id == n.ID || now-other.LastSeen > preferFreshMS {
+			continue
+		}
+		if !poolMatch(t.Pool, other) {
+			continue
+		}
+		if u, ok := s.upgrades[id]; ok && u.State != proto.UpgradeDone && u.State != proto.UpgradeFailed {
+			continue // being upgraded: its workers stopped pulling
+		}
+		os := s.effectiveSlotsLocked(other)
+		if os <= 0 || runningByNode[id] >= os {
+			continue
+		}
+		// A node that already failed this task is skipped when someone else can
+		// take it, so it must not be treated as a preferred target either.
+		if failedOnNode(t, id) && s.otherReadyNodeLocked(id, t.Pool, runningByNode) {
+			continue
+		}
+		ou := float64(runningByNode[id]) / float64(os)
+		if ou < myUtil-1e-9 || (ou <= myUtil+1e-9 && nodeOrderKey(other) < myKey) {
+			return true
+		}
+	}
+	return false
+}
+
 // otherReadyNodeLocked reports whether another online node matching pool has
 // a free slot right now (so a retry can avoid the node that just failed).
 func (s *Store) otherReadyNodeLocked(exclude, pool string, runningByNode map[string]int) bool {
@@ -463,6 +513,11 @@ func (s *Store) Pull(nodeID string) *proto.Task {
 		if failedOnNode(t, nodeID) && s.otherReadyNodeLocked(nodeID, t.Pool, runningByNode) {
 			continue
 		}
+		// Spread queued work across all matching idle nodes instead of letting
+		// one machine grab everything.
+		if s.shouldDeferLocked(n, t, runningByNode, now) {
+			continue
+		}
 		if best == nil || taskLess(t, best) {
 			best = t
 		}
@@ -480,6 +535,9 @@ func (s *Store) Pull(nodeID string) *proto.Task {
 	best.ExitCode, best.Error = 0, ""
 	best.Artifact, best.ArtifactBytes = nil, 0
 	_ = os.Remove(s.artifactPath(best.ID))
+	// Load changed: wake other parked pullers so the next task goes to the
+	// now-least-loaded node instead of waiting for their long-poll to expire.
+	s.broadcastLocked()
 	cp := *best
 	return &cp
 }

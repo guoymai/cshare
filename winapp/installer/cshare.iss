@@ -2,7 +2,9 @@
 ; 编译：ISCC.exe winapp\installer\cshare.iss   或  .\winapp\build.ps1
 
 #define MyAppName "cshare"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+#define MyAppVersion "0.8.0"
+#endif
 #define MyAppPublisher "cshare"
 #define MyAppExeName "cshare-panel.exe"
 

@@ -129,6 +129,49 @@ func installToolchain(baseURL, token, nodeID, tc string) error {
 	return nil
 }
 
+// startUpgrade asks the leader to upgrade one node (id or name) to the
+// published version. The command is delivered on the node's next heartbeat.
+func startUpgrade(baseURL, token, nodeID string, force bool) (*proto.UpgradeStartResp, error) {
+	if baseURL == "" {
+		return nil, errors.New("Master 地址为空")
+	}
+	body, _ := json.Marshal(proto.UpgradeStartReq{Nodes: []string{nodeID}, Force: force})
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/upgrade/start", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("X-CShare-Token", token)
+	}
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&e)
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			return nil, errors.New("口令校验失败（401）")
+		case http.StatusServiceUnavailable:
+			return nil, errors.New("集群正在选举 leader，请稍候重试")
+		}
+		if e.Error != "" {
+			return nil, errors.New(e.Error)
+		}
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var out proto.UpgradeStartResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // fetchState reads /api/state from the master, authenticating with the token header.
 func fetchState(baseURL, token string) (*proto.StateView, error) {
 	if baseURL == "" {

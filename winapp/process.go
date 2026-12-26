@@ -98,9 +98,6 @@ type ProcManager struct {
 	done     chan struct{}
 	expected bool
 	onExit   func(code int, expected bool)
-	lastCLI  string
-	lastLog  string
-	lastArgs []string
 }
 
 func (m *ProcManager) Running() bool {
@@ -130,10 +127,20 @@ func (m *ProcManager) Start(cli, logPath string, args []string) error {
 
 	cmd := exec.Command(cli, args...)
 	cmd.Dir = filepath.Dir(cli)
-	cmd.Env = append(os.Environ(), "CSHARE_PANEL=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	// CSHARE_PANEL tells the CLI's Windows self-upgrade to write "<exe>.upgrade"
+	// instead of spawning its own replacement; the panel watches that flag and
+	// relaunches the service with the new binary.
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, e := range os.Environ() {
+		if len(e) >= len("CSHARE_PANEL=") && strings.EqualFold(e[:len("CSHARE_PANEL=")], "CSHARE_PANEL=") {
+			continue
+		}
+		env = append(env, e)
+	}
+	cmd.Env = append(env, "CSHARE_PANEL=1")
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return fmt.Errorf("启动服务失败：%v", err)
@@ -147,9 +154,6 @@ func (m *ProcManager) Start(cli, logPath string, args []string) error {
 	m.job = job
 	m.done = done
 	m.expected = false
-	m.lastCLI = cli
-	m.lastLog = logPath
-	m.lastArgs = append([]string(nil), args...)
 
 	go func() {
 		waitErr := cmd.Wait()
@@ -175,20 +179,6 @@ func (m *ProcManager) Start(cli, logPath string, args []string) error {
 		}
 		cb := m.onExit
 		m.mu.Unlock()
-		// Self-upgrade: the old binary swapped the files and left a flag next
-		// to the executable asking us to start the new version.
-		if !expected {
-			if rcli, rlog, rargs, ok := m.takeUpgradeRestart(); ok {
-				go func() {
-					time.Sleep(250 * time.Millisecond)
-					_ = m.Start(rcli, rlog, rargs)
-				}()
-				if cb != nil {
-					cb(0, true)
-				}
-				return
-			}
-		}
 		if cb != nil {
 			cb(code, expected)
 		}
@@ -217,26 +207,6 @@ func (m *ProcManager) Stop() {
 	case <-done:
 	case <-time.After(4 * time.Second):
 	}
-}
-
-// takeUpgradeRestart consumes the "<exe>.upgrade" flag left by a self-upgrading
-// cshare process and returns the original launch parameters so the new binary
-// can be started with the same args.
-func (m *ProcManager) takeUpgradeRestart() (cli, logPath string, args []string, ok bool) {
-	m.mu.Lock()
-	cli, logPath = m.lastCLI, m.lastLog
-	args = append([]string(nil), m.lastArgs...)
-	m.mu.Unlock()
-	if cli == "" || len(args) == 0 {
-		return "", "", nil, false
-	}
-	if _, err := os.Stat(cli + ".upgrade"); err != nil {
-		return "", "", nil, false
-	}
-	if err := os.Remove(cli + ".upgrade"); err != nil {
-		return "", "", nil, false
-	}
-	return cli, logPath, args, true
 }
 
 // cliPath locates the bundled cshare CLI next to the panel executable.

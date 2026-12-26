@@ -104,6 +104,7 @@ type App struct {
 	lblSvcTarget *walk.Label
 	lblSvcProc   *walk.Label
 	lblOwnNode   *walk.Label
+	lblUpgrade   *walk.Label
 
 	// tables
 	nodesModel *tableModel
@@ -113,11 +114,17 @@ type App struct {
 	tvJobs     *walk.TableView
 	tvEnv      *walk.TableView
 	envNodeIDs []string
+	nodeIDs    []string
 
 	// environment (toolchains)
 	btnEnvInstall *walk.PushButton
 	lblEnvHint    *walk.Label
 	envBusy       atomic.Bool
+
+	// node upgrade
+	btnNodeUpgrade *walk.PushButton
+	lblNodeHint    *walk.Label
+	nodeBusy       atomic.Bool
 
 	// settings
 	rbAgent     *walk.RadioButton
@@ -279,6 +286,7 @@ func (a *App) createWindow() error {
 							Label{AssignTo: &a.lblSvcTarget, Text: "目标：—", TextColor: colText},
 							Label{AssignTo: &a.lblSvcProc, Text: "进程：未启动", TextColor: colText},
 							Label{AssignTo: &a.lblOwnNode, Text: "本机节点：—", TextColor: colText},
+							Label{AssignTo: &a.lblUpgrade, Text: "已发布升级包：—", TextColor: colText},
 						},
 					},
 					GroupBox{
@@ -289,8 +297,9 @@ func (a *App) createWindow() error {
 							Label{Text: "1. 默认「自动加入集群」（免密）：本机运行 master，与局域网内其他 cshare master 自动发现并选举 leader；被选为 leader 时统一调度，否则自动作为 follower 接入 leader 并贡献本机算力，无需任何配置。", TextColor: colGray},
 							Label{Text: "2. 在「设置」可切换为纯工作节点（Agent，不参与选举、不提供看板）或调整口令/监听地址；口令留空 = 免密开放模式，填写口令则发现应答携带口令供自动认证。", TextColor: colGray},
 							Label{Text: "3. 「打开 Web 看板」打开本机 http://127.0.0.1:7979/ 全局看板（follower 自动代理到 leader），可查看节点负载、任务进度并勾选本机参与调度的 CPU 核心。", TextColor: colGray},
-							Label{Text: "4. 「环境」页查看各节点探测到的构建工具链（C/C++、Go、Node.js、Python、Rust、Git）；缺少 C/C++ 编译器的 Windows 节点可一键安装 zig 编译器（自带 clang 与标准库，无需 Visual Studio）。", TextColor: colGray},
-							Label{Text: "5. 关闭窗口时面板最小化到系统托盘，服务继续在后台运行；在托盘菜单选择「退出」才会停止服务。", TextColor: colGray},
+							Label{Text: "4. 「环境」页查看各节点探测到的构建工具链（C/C++、Go、Node.js、Python、Rust、Git）与便携环境包缓存；缺少 C/C++ 编译器的 Windows 节点可一键安装 zig 编译器（自带 clang 与标准库，无需 Visual Studio）。", TextColor: colGray},
+							Label{Text: "5. 「节点」页显示各节点版本号；集群发布升级包（cshare upgrade --from-dir dist）后选中落后节点点「升级所选节点」，节点自动下载校验、等待任务结束后原地替换重启（Windows 由面板自动拉起新服务）。", TextColor: colGray},
+							Label{Text: "6. 关闭窗口时面板最小化到系统托盘，服务继续在后台运行；在托盘菜单选择「退出」才会停止服务。", TextColor: colGray},
 						},
 					},
 					VSpacer{},
@@ -300,7 +309,13 @@ func (a *App) createWindow() error {
 				Title:  "节点",
 				Layout: VBox{Alignment: AlignHNearVNear, Margins: mg(12, 12, 12, 12), Spacing: 8},
 				Children: []Widget{
-					Label{Text: "集群节点（来自 master /api/state，每 2 秒自动刷新）", TextColor: colGray},
+					Composite{
+						Layout: HBox{MarginsZero: true, Spacing: 8},
+						Children: []Widget{
+							Label{Text: "集群节点（来自 master /api/state，每 2 秒自动刷新）", TextColor: colGray, StretchFactor: 1, Alignment: AlignHNearVCenter},
+							PushButton{AssignTo: &a.btnNodeUpgrade, Text: "升级所选节点", MinSize: Size{Width: 150, Height: 30}, MaxSize: Size{Width: 150, Height: 30}, OnClicked: a.onUpgradeNode},
+						},
+					},
 					TableView{
 						AssignTo:                 &a.tvNodes,
 						StretchFactor:            1,
@@ -312,15 +327,19 @@ func (a *App) createWindow() error {
 						CellStyler:               a.nodesModel,
 						Columns: []TableViewColumn{
 							{Title: "节点名称", Width: 190},
-							{Title: "状态", Width: 86},
-							{Title: "池", Width: 140},
-							{Title: "槽位（运行/总）", Width: 120},
-							{Title: "CPU", Width: 72},
-							{Title: "内存（已用/总）", Width: 150},
-							{Title: "核数", Width: 60},
-							{Title: "最后心跳", Width: 110},
+							{Title: "状态", Width: 78},
+							{Title: "版本", Width: 90},
+							{Title: "升级", Width: 180},
+							{Title: "池", Width: 130},
+							{Title: "槽位（运行/总）", Width: 115},
+							{Title: "CPU", Width: 64},
+							{Title: "内存（已用/总）", Width: 145},
+							{Title: "核数", Width: 55},
+							{Title: "最后心跳", Width: 100},
 						},
 					},
+					Label{Text: "自升级：发布升级包后，选中节点点右上角「升级所选节点」。节点在下一心跳收到指令，下载并校验 sha256，等待当前任务结束后原地替换重启（Windows 面板会自动拉起新服务），进度见列表。", TextColor: colGray},
+					Label{AssignTo: &a.lblNodeHint, Text: "", TextColor: colGray},
 				},
 			},
 			{
@@ -339,7 +358,8 @@ func (a *App) createWindow() error {
 						CellStyler:               a.jobsModel,
 						Columns: []TableViewColumn{
 							{Title: "批次 ID", Width: 130},
-							{Title: "名称", Width: 320},
+							{Title: "名称", Width: 290},
+							{Title: "发起人", Width: 170},
 							{Title: "状态", Width: 90},
 							{Title: "进度（完成/总数）", Width: 130},
 							{Title: "运行", Width: 56},
@@ -371,15 +391,16 @@ func (a *App) createWindow() error {
 						Model:                    a.envModel,
 						CellStyler:               a.envModel,
 						Columns: []TableViewColumn{
-							{Title: "节点名称", Width: 200},
-							{Title: "状态", Width: 68},
-							{Title: "C/C++", Width: 175},
-							{Title: "Go", Width: 135},
-							{Title: "Node.js", Width: 115},
-							{Title: "Python", Width: 135},
-							{Title: "Rust", Width: 125},
-							{Title: "Git", Width: 115},
-							{Title: "环境任务", Width: 260},
+							{Title: "节点名称", Width: 190},
+							{Title: "状态", Width: 64},
+							{Title: "C/C++", Width: 165},
+							{Title: "Go", Width: 120},
+							{Title: "Node.js", Width: 105},
+							{Title: "Python", Width: 120},
+							{Title: "Rust", Width: 110},
+							{Title: "Git", Width: 100},
+							{Title: "便携环境", Width: 225},
+							{Title: "环境任务", Width: 240},
 						},
 					},
 					Label{Text: "缺少 C/C++ 编译器的节点（典型：没装 Visual Studio / MSVC / gcc / clang 的 Windows 机器）选中后点右上角按钮一键安装：master 在节点下一次心跳下发，节点后台下载 zig（约 75MB，自带 clang 与标准库）并自动配置到任务 PATH（cc / gcc / clang），无需重启或 sudo。", TextColor: colGray},
@@ -467,15 +488,16 @@ func (a *App) createWindow() error {
 	}
 
 	a.proc.onExit = func(code int, expected bool) {
-		if a.quitting.Load() {
+		if expected || a.quitting.Load() {
 			return
 		}
 		a.mw.Synchronize(func() {
-			if !expected {
-				a.exitMsg = fmt.Sprintf("服务进程已退出（退出码 %d），详情请查看「日志」", code)
-			} else if a.proc.Running() {
-				a.exitMsg = ""
+			// Windows self-upgrade: the CLI replaced cshare-cli.exe and wrote
+			// "<exe>.upgrade" before exiting; relaunch with the new binary.
+			if a.maybeRestartAfterUpgrade() {
+				return
 			}
+			a.exitMsg = fmt.Sprintf("服务进程已退出（退出码 %d），详情请查看「日志」", code)
 			a.updateHeader()
 			a.refreshAsync()
 		})
@@ -693,6 +715,49 @@ func (a *App) startService() {
 	a.updateHeader()
 	a.refreshAsync()
 	a.refreshLog(true)
+}
+
+// upgradeMarkerPath is the flag file a CLI under CSHARE_PANEL=1 writes after
+// swapping its own exe during a self-upgrade.
+func (a *App) upgradeMarkerPath() string {
+	return cliPath() + ".upgrade"
+}
+
+// maybeRestartAfterUpgrade relaunches the service when the CLI left an upgrade
+// marker. Must be called on the UI thread. Returns true when an upgrade restart
+// was handled (or is still waiting for the old process to exit).
+func (a *App) maybeRestartAfterUpgrade() bool {
+	if a.quitting.Load() {
+		return false
+	}
+	marker := a.upgradeMarkerPath()
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		return false
+	}
+	if a.proc.Running() {
+		// Marker written but old process has not exited yet; onExit will fire.
+		return true
+	}
+	ver := strings.TrimSpace(string(data))
+	_ = os.Remove(marker)
+	a.exitMsg = ""
+	a.startService()
+	msg := "cshare 服务已自动升级并重新启动。"
+	if ver != "" {
+		msg = "cshare 服务已自动升级到 v" + strings.TrimPrefix(ver, "v") + " 并重新启动。"
+	}
+	a.setNodeHint("节点升级完成："+msg, colGreen)
+	if a.notify != nil {
+		_ = a.notify.ShowInfo(appTitle, msg)
+	}
+	// Log the upgrade restart in the service log for visibility.
+	cfg := a.getConfig()
+	if f, ferr := os.OpenFile(serviceLogPath(cfg.Mode), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); ferr == nil {
+		_, _ = fmt.Fprintf(f, "%s 管理面板：检测到自升级标记，已用新版本重新启动 cshare 服务\n", time.Now().Format("2006-01-02 15:04:05"))
+		_ = f.Close()
+	}
+	return true
 }
 
 func (a *App) onOpenDashboard() {
@@ -1048,8 +1113,36 @@ func (a *App) updateServiceDetails(cfg Config, st *proto.StateView) {
 			if !a.isOnline(n, st) {
 				stateTxt = "离线"
 			}
-			_ = a.lblOwnNode.SetText(fmt.Sprintf("本机节点：%s · %s · %s · 槽位 %d/%d · CPU %.0f%% · 内存 %s / %s",
-				n.Name, stateTxt, n.Pool, n.Running, n.Slots, n.CPUUsage, fmtBytes(n.MemUsed), fmtBytes(n.MemTotal)))
+			_ = a.lblOwnNode.SetText(fmt.Sprintf("本机节点：%s · %s · %s · 槽位 %d/%d · CPU %.0f%% · 内存 %s / %s · 版本 %s",
+				n.Name, stateTxt, n.Pool, n.Running, n.Slots, n.CPUUsage, fmtBytes(n.MemUsed), fmtBytes(n.MemTotal), formatVersion(n.Version)))
+		}
+	}
+
+	if a.lblUpgrade != nil {
+		switch {
+		case st == nil:
+			_ = a.lblUpgrade.SetText("已发布升级包：—")
+			a.lblUpgrade.SetTextColor(colGray)
+		case st.Upgrade != nil && st.Upgrade.Version != "":
+			bins := "尚未缓存平台二进制"
+			if len(st.Upgrade.Binaries) > 0 {
+				bins = "已缓存 " + strings.Join(st.Upgrade.Binaries, ", ")
+			}
+			upgradable := 0
+			for i := range st.Nodes {
+				n := &st.Nodes[i]
+				if n.Version != "" &&
+					strings.TrimPrefix(n.Version, "v") != strings.TrimPrefix(st.Upgrade.Version, "v") &&
+					a.isOnline(n, st) && hasUpgradeBinary(st.Upgrade, n.OS, n.Arch) {
+					upgradable++
+				}
+			}
+			_ = a.lblUpgrade.SetText(fmt.Sprintf("已发布升级包：%s · %s · 可升级在线节点 %d 台（在「节点」页选中后点「升级所选节点」）",
+				formatVersion(st.Upgrade.Version), bins, upgradable))
+			a.lblUpgrade.SetTextColor(colText)
+		default:
+			_ = a.lblUpgrade.SetText("已发布升级包：未发布（在任意机器执行 cshare upgrade --from-dir dist 发布后，可在「节点」页一键升级节点）")
+			a.lblUpgrade.SetTextColor(colGray)
 		}
 	}
 }
@@ -1083,11 +1176,13 @@ func (a *App) updateTables(cfg Config, st *proto.StateView) {
 		a.jobsModel.setRows(nil, nil)
 		a.envModel.setRows(nil, nil)
 		a.envNodeIDs = nil
+		a.nodeIDs = nil
 		return
 	}
 
 	nodeRows := make([][]interface{}, 0, len(st.Nodes))
 	nodeColors := make([][]walk.Color, 0, len(st.Nodes))
+	nodeIDs := make([]string, 0, len(st.Nodes))
 	for i := range st.Nodes {
 		n := &st.Nodes[i]
 		online := a.isOnline(n, st)
@@ -1099,9 +1194,12 @@ func (a *App) updateTables(cfg Config, st *proto.StateView) {
 		if online {
 			stateTxt, stateCol = "● 在线", colGreen
 		}
+		upTxt, upCol := nodeUpgradeCell(n, st, online)
 		row := []interface{}{
 			name,
 			stateTxt,
+			formatVersion(n.Version),
+			upTxt,
 			n.Pool,
 			fmt.Sprintf("%d / %d", n.Running, n.Slots),
 			fmt.Sprintf("%.0f%%", n.CPUUsage),
@@ -1112,9 +1210,13 @@ func (a *App) updateTables(cfg Config, st *proto.StateView) {
 		colors := make([]walk.Color, len(row))
 		colors[0] = colText
 		colors[1] = stateCol
+		colors[2] = colText
+		colors[3] = upCol
 		nodeRows = append(nodeRows, row)
 		nodeColors = append(nodeColors, colors)
+		nodeIDs = append(nodeIDs, n.ID)
 	}
+	a.nodeIDs = nodeIDs
 	a.nodesModel.setRows(nodeRows, nodeColors)
 
 	jobs := make([]proto.Job, len(st.Jobs))
@@ -1125,9 +1227,14 @@ func (a *App) updateTables(cfg Config, st *proto.StateView) {
 	jobColors := make([][]walk.Color, 0, len(jobs))
 	for _, j := range jobs {
 		statusTxt, statusCol := jobStatus(j.Status)
+		by := j.SubmittedBy
+		if by == "" {
+			by = "—"
+		}
 		row := []interface{}{
 			j.ID,
 			j.Name,
+			by,
 			statusTxt,
 			fmt.Sprintf("%d / %d", j.Done, j.Total),
 			j.Running,
@@ -1136,7 +1243,7 @@ func (a *App) updateTables(cfg Config, st *proto.StateView) {
 			fmtTime(j.CreatedAt),
 		}
 		colors := make([]walk.Color, len(row))
-		colors[2] = statusCol
+		colors[3] = statusCol
 		jobRows = append(jobRows, row)
 		jobColors = append(jobColors, colors)
 	}
@@ -1184,6 +1291,9 @@ func (a *App) updateEnvTable(cfg Config, st *proto.StateView) {
 			row = append(row, txt)
 			col = append(col, c)
 		}
+		pkgTxt, pkgCol := envPackagesCell(n)
+		row = append(row, pkgTxt)
+		col = append(col, pkgCol)
 		taskTxt, taskCol := envTaskText(n)
 		row = append(row, taskTxt)
 		col = append(col, taskCol)
@@ -1221,6 +1331,130 @@ func toolchainCell(tc *proto.Toolchain) (string, walk.Color) {
 	default:
 		return "未安装", colGray
 	}
+}
+
+func formatVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "—"
+	}
+	if strings.HasPrefix(v, "v") {
+		return v
+	}
+	return "v" + v
+}
+
+func shortText(v string, max int) string {
+	v = strings.TrimSpace(v)
+	r := []rune(v)
+	if max > 1 && len(r) > max {
+		return string(r[:max-1]) + "…"
+	}
+	return v
+}
+
+func upgradeStateLabel(state string) string {
+	switch state {
+	case proto.UpgradePending:
+		return "待升级"
+	case proto.UpgradeDownloading:
+		return "下载中"
+	case proto.UpgradeVerifying:
+		return "校验中"
+	case proto.UpgradeWaiting:
+		return "等待任务结束"
+	case proto.UpgradeApplying:
+		return "重启中"
+	case proto.UpgradeDone:
+		return "已升级"
+	case proto.UpgradeFailed:
+		return "失败"
+	default:
+		return state
+	}
+}
+
+func hasUpgradeBinary(info *proto.UpgradeInfo, osName, arch string) bool {
+	if info == nil {
+		return false
+	}
+	key := osName + "-" + arch
+	for _, b := range info.Binaries {
+		if b == key {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeUpgradeCell(n *proto.Node, st *proto.StateView, online bool) (string, walk.Color) {
+	if n.Upgrade != nil && n.Upgrade.State != "" {
+		u := n.Upgrade
+		ver := formatVersion(u.Version)
+		switch u.State {
+		case proto.UpgradeDone:
+			// Master keeps the last "done" status per node id; only trust it
+			// when the node actually reports the upgraded version.
+			if n.Version != "" && strings.TrimPrefix(n.Version, "v") == strings.TrimPrefix(u.Version, "v") {
+				return "✓ 已升级 " + ver, colGreen
+			}
+		case proto.UpgradeFailed:
+			msg := "升级失败"
+			if u.Error != "" {
+				msg += "：" + shortText(u.Error, 30)
+			}
+			return msg, colRed
+		default:
+			txt := upgradeStateLabel(u.State) + " " + ver
+			if u.State == proto.UpgradeDownloading && u.Progress > 0 {
+				txt += fmt.Sprintf(" %d%%", u.Progress)
+			}
+			return txt, colOrange
+		}
+	}
+	if st == nil || st.Upgrade == nil || st.Upgrade.Version == "" {
+		return "—", colGray
+	}
+	target := formatVersion(st.Upgrade.Version)
+	if strings.TrimPrefix(n.Version, "v") == strings.TrimPrefix(st.Upgrade.Version, "v") && n.Version != "" {
+		return "已是最新", colGray
+	}
+	if !hasUpgradeBinary(st.Upgrade, n.OS, n.Arch) {
+		return "无此平台升级包", colGray
+	}
+	if online {
+		return "可升级 → " + target, colOrange
+	}
+	return "可升级 → " + target + "（离线）", colGray
+}
+
+func envPackagesCell(n *proto.Node) (string, walk.Color) {
+	if len(n.Envs) == 0 {
+		return "—", colGray
+	}
+	for _, e := range n.Envs {
+		if e.Installing {
+			if e.Progress > 0 {
+				return fmt.Sprintf("下载中 %s %s（%d%%）", e.ID, e.Version, e.Progress), colOrange
+			}
+			return fmt.Sprintf("下载中 %s %s…", e.ID, e.Version), colOrange
+		}
+	}
+	for _, e := range n.Envs {
+		if e.Error != "" && !e.Installed {
+			return fmt.Sprintf("失败 %s：%s", e.ID, shortText(e.Error, 22)), colRed
+		}
+	}
+	parts := make([]string, 0, len(n.Envs))
+	for _, e := range n.Envs {
+		if e.Installed {
+			parts = append(parts, e.ID+" "+e.Version)
+		}
+	}
+	if len(parts) == 0 {
+		return "—", colGray
+	}
+	return shortText(strings.Join(parts, " · "), 34), colGreen
 }
 
 func envTaskText(n *proto.Node) (string, walk.Color) {
@@ -1263,6 +1497,108 @@ func (a *App) setEnvHint(msg string, color walk.Color) {
 	}
 	_ = a.lblEnvHint.SetText(msg)
 	a.lblEnvHint.SetTextColor(color)
+}
+
+func (a *App) setNodeHint(msg string, color walk.Color) {
+	if a.lblNodeHint == nil {
+		return
+	}
+	_ = a.lblNodeHint.SetText(msg)
+	a.lblNodeHint.SetTextColor(color)
+}
+
+func (a *App) onUpgradeNode() {
+	if !a.nodeBusy.CompareAndSwap(false, true) {
+		return
+	}
+	fail := func(msg string, c walk.Color) {
+		a.nodeBusy.Store(false)
+		a.setNodeHint(msg, c)
+	}
+	idx := -1
+	if a.tvNodes != nil {
+		idx = a.tvNodes.CurrentIndex()
+	}
+	if idx < 0 || idx >= len(a.nodeIDs) {
+		fail("请先在节点列表中选择一个节点。", colOrange)
+		return
+	}
+	if a.state == nil {
+		fail("暂未获取到集群状态，请稍后再试。", colOrange)
+		return
+	}
+	var node *proto.Node
+	for i := range a.state.Nodes {
+		if a.state.Nodes[i].ID == a.nodeIDs[idx] {
+			node = &a.state.Nodes[i]
+			break
+		}
+	}
+	if node == nil {
+		fail("节点已不在集群列表中，请刷新后重试。", colOrange)
+		return
+	}
+	nodeID, nodeName := node.ID, node.Name
+	if a.state.Upgrade == nil || a.state.Upgrade.Version == "" {
+		fail("尚未发布升级包：请先在一台机器执行 cshare upgrade --from-dir dist 发布版本。", colOrange)
+		return
+	}
+	if node.Version != "" && strings.TrimPrefix(node.Version, "v") == strings.TrimPrefix(a.state.Upgrade.Version, "v") {
+		fail("节点「"+nodeName+"」已是最新版本（"+formatVersion(node.Version)+"），无需升级。", colGreen)
+		return
+	}
+	if node.Upgrade != nil && node.Upgrade.State != "" && node.Upgrade.State != proto.UpgradeDone && node.Upgrade.State != proto.UpgradeFailed {
+		fail("节点「"+nodeName+"」正在升级（"+upgradeStateLabel(node.Upgrade.State)+"），请等待完成。", colOrange)
+		return
+	}
+	if node.Upgrade != nil && node.Upgrade.State == proto.UpgradeDone &&
+		node.Version != "" && strings.TrimPrefix(node.Version, "v") == strings.TrimPrefix(node.Upgrade.Version, "v") {
+		fail("节点「"+nodeName+"」已是最新版本（"+formatVersion(node.Version)+"），无需升级。", colGreen)
+		return
+	}
+	if !hasUpgradeBinary(a.state.Upgrade, node.OS, node.Arch) {
+		fail("leader 尚未缓存 "+node.OS+"-"+node.Arch+" 平台的升级包，无法升级该节点。", colRed)
+		return
+	}
+	cfg := a.getConfig()
+	ep := a.getEndpoint()
+	if cfg.Mode == modeMaster {
+		ep = endpoint{URL: "http://127.0.0.1:" + listenPort(cfg.Listen), Token: cfg.Token}
+	}
+	if ep.URL == "" {
+		fail("尚未发现 master，无法下发升级请求。", colRed)
+		return
+	}
+	a.setNodeHint("正在向节点「"+nodeName+"」下发升级请求…", colGray)
+	if a.btnNodeUpgrade != nil {
+		a.btnNodeUpgrade.SetEnabled(false)
+	}
+	go func() {
+		resp, err := startUpgrade(ep.URL, ep.Token, nodeID, false)
+		if a.quitting.Load() {
+			return
+		}
+		a.mw.Synchronize(func() {
+			a.nodeBusy.Store(false)
+			if a.btnNodeUpgrade != nil {
+				a.btnNodeUpgrade.SetEnabled(true)
+			}
+			switch {
+			case err != nil:
+				a.setNodeHint("下发升级失败："+err.Error(), colRed)
+			case resp != nil && len(resp.Targets) > 0:
+				t := resp.Targets[0]
+				a.setNodeHint(fmt.Sprintf("已向节点「%s」下发升级请求：%s → %s。节点将在下一心跳下载、校验 sha256，等待当前任务结束后重启替换（Windows 面板自动拉起新服务）。",
+					t.Name, formatVersion(t.From), formatVersion(t.To)), colGreen)
+			case resp != nil && len(resp.Skipped) > 0:
+				sk := resp.Skipped[0]
+				a.setNodeHint("未升级节点「"+sk.Name+"」："+sk.Reason, colOrange)
+			default:
+				a.setNodeHint("已提交升级请求，等待节点响应。", colGreen)
+			}
+			a.refreshAsync()
+		})
+	}()
 }
 
 func (a *App) onInstallCCompiler() {

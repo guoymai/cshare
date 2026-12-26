@@ -76,16 +76,16 @@ cd cshare
 
 - **免密自动加入集群（默认，零配置）**：首次打开无需任何设置即自动启动内置 `cshare master`（监听 `:7979`，无口令开放模式），通过局域网 UDP 7978 与其他 master 自动发现并选举 leader：被选为 **Leader** 时统一调度，否则自动作为 **Follower** 接入 leader 并贡献本机算力，本机看板照常显示全局状态并可逐核勾选本机算力
 - **角色**：默认「自动加入集群（Master）」；也可在「设置」切换为「纯工作节点（Agent）」——不参与选举、不提供看板，自动发现并加入 leader 并采用发现应答里的集群口令完成自动认证（免密）
-- **概览**：集群角色（Leader / Follower → leader 名称与地址）、在线节点、总槽位、运行中 / 排队中 / 已完成 / 失败统计，本机服务与节点负载，每 2 秒自动刷新（选举期间 503 自动等待重试）
+- **概览**：集群角色（Leader / Follower → leader 名称与地址）、在线节点、总槽位、运行中 / 排队中 / 已完成 / 失败统计，本机服务与节点负载（含当前版本号），以及已发布升级包版本 / leader 已缓存平台 / 可升级在线节点数，每 2 秒自动刷新（选举期间 503 自动等待重试）
 - **设置**（均为可选覆盖）：监听地址（默认 `:7979`）、口令 Token 留空 = 免密 / 自动认证、节点名称（默认主机名）、并发槽位（留空 = 调度中心全部核心、工作节点核数-1）、Master 模式下本机是否同时作为 worker（默认开启）；保存并应用后立即重启服务生效
-- **节点 / 任务**：集群节点列表与任务批次进度列表
-- **环境**：查看各节点探测到的构建工具链（C/C++、Go、Node.js、Python、Rust、Git 的安装状态与版本，每 2 秒随 `/api/state` 刷新）；选中缺少 C/C++ 编译器的节点（典型：未装 Visual Studio / MSVC / gcc / clang 的 Windows 机器）可一键下发 `POST /api/nodes/{id}/env/install`（`{"toolchain":"c"}`），节点在下一次心跳接收后在后台下载 zig（自带 clang 与标准库，约 75MB）并自动配置到任务 PATH（`cc` / `gcc` / `clang`），列表实时显示排队、下载进度（%）与失败原因；节点名称默认使用与 macOS / 看板一致的主机名
+- **节点 / 任务**：集群节点列表（含节点版本号、已发布升级包与升级进度：待升级 / 下载中 / 校验中 / 等待任务结束 / 重启中 / 已升级 / 失败；发布升级包后选中节点点「升级所选节点」调用 `POST /api/upgrade/start` 下发）与任务批次进度列表（含发起人 `submitted_by`）
+- **环境**：查看各节点探测到的构建工具链（C/C++、Go、Node.js、Python、Rust、Git 的安装状态与版本，每 2 秒随 `/api/state` 刷新）与便携环境包缓存（`nodes[].envs`：已缓存版本、按需下载进度 %、失败原因）；选中缺少 C/C++ 编译器的节点（典型：未装 Visual Studio / MSVC / gcc / clang 的 Windows 机器）可一键下发 `POST /api/nodes/{id}/env/install`（`{"toolchain":"c"}`），节点在下一次心跳接收后在后台下载 zig（自带 clang 与标准库，约 75MB）并自动配置到任务 PATH（`cc` / `gcc` / `clang`），列表实时显示排队、下载进度（%）与失败原因；节点名称默认使用与 macOS / 看板一致的主机名
 - **日志**：查看当前服务日志（`~/.cshare/logs/master.log` 或 `agent.log`），可用记事本打开
 - **打开 Web 看板**：一键打开本机 `http://127.0.0.1:7979/` 全局看板（follower 自动代理到 leader；Agent 模式自动带上发现到的地址与口令）
 - 关闭窗口时最小化到系统托盘，服务继续在后台运行；托盘菜单选择「退出」才会停止服务（退出或强杀面板时自动结束内置 `cshare-cli.exe`，不留孤儿进程）；再次启动会唤起已有窗口
 - 配置存 `~/.cshare/app.json`（与 macOS 菜单栏应用共用格式）；支持 `CSHARE_HOME` 环境变量覆盖数据目录
 
-重新构建：`.\winapp\build.ps1`（需要 Go 1.22+ 与 Inno Setup 6；只构建两个 exe 加 `-SkipInstaller`）。源码在 `winapp/`，安装包脚本在 `winapp/installer/cshare.iss`。
+重新构建：`.\winapp\build.ps1`（需要 Go 1.22+ 与 Inno Setup 6；只构建两个 exe 加 `-SkipInstaller`）。构建时自动从 `internal/proto/proto.go` 读取版本号，通过 `-ldflags` 注入 Version / Commit / BuildTime（与 `build.sh` 一致），并刷新 `dist/manifest.json` 的 windows/amd64 条目，便于 `cshare upgrade --from-dir dist` 发布升级包。源码在 `winapp/`，安装包脚本在 `winapp/installer/cshare.iss`。
 
 ## 快速开始（每台机器跑同样的程序）
 

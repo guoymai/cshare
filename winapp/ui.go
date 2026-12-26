@@ -19,12 +19,14 @@ import (
 	. "github.com/lxn/walk/declarative"
 
 	"cshare/internal/proto"
+	"cshare/internal/toolchain"
 )
 
 const (
 	tabOverview = iota
 	tabNodes
 	tabJobs
+	tabEnv
 	tabSettings
 	tabLogs
 )
@@ -106,8 +108,16 @@ type App struct {
 	// tables
 	nodesModel *tableModel
 	jobsModel  *tableModel
+	envModel   *tableModel
 	tvNodes    *walk.TableView
 	tvJobs     *walk.TableView
+	tvEnv      *walk.TableView
+	envNodeIDs []string
+
+	// environment (toolchains)
+	btnEnvInstall *walk.PushButton
+	lblEnvHint    *walk.Label
+	envBusy       atomic.Bool
 
 	// settings
 	rbAgent     *walk.RadioButton
@@ -169,6 +179,7 @@ func (a *App) setEndpoint(ep endpoint) {
 func (a *App) createWindow() error {
 	a.nodesModel = &tableModel{}
 	a.jobsModel = &tableModel{}
+	a.envModel = &tableModel{}
 
 	baseFont := Font{Family: "Microsoft YaHei UI", PointSize: 9}
 	titleFont := Font{Family: "Microsoft YaHei UI", PointSize: 16, Bold: true}
@@ -278,7 +289,8 @@ func (a *App) createWindow() error {
 							Label{Text: "1. 默认「自动加入集群」（免密）：本机运行 master，与局域网内其他 cshare master 自动发现并选举 leader；被选为 leader 时统一调度，否则自动作为 follower 接入 leader 并贡献本机算力，无需任何配置。", TextColor: colGray},
 							Label{Text: "2. 在「设置」可切换为纯工作节点（Agent，不参与选举、不提供看板）或调整口令/监听地址；口令留空 = 免密开放模式，填写口令则发现应答携带口令供自动认证。", TextColor: colGray},
 							Label{Text: "3. 「打开 Web 看板」打开本机 http://127.0.0.1:7979/ 全局看板（follower 自动代理到 leader），可查看节点负载、任务进度并勾选本机参与调度的 CPU 核心。", TextColor: colGray},
-							Label{Text: "4. 关闭窗口时面板最小化到系统托盘，服务继续在后台运行；在托盘菜单选择「退出」才会停止服务。", TextColor: colGray},
+							Label{Text: "4. 「环境」页查看各节点探测到的构建工具链（C/C++、Go、Node.js、Python、Rust、Git）；缺少 C/C++ 编译器的 Windows 节点可一键安装 zig 编译器（自带 clang 与标准库，无需 Visual Studio）。", TextColor: colGray},
+							Label{Text: "5. 关闭窗口时面板最小化到系统托盘，服务继续在后台运行；在托盘菜单选择「退出」才会停止服务。", TextColor: colGray},
 						},
 					},
 					VSpacer{},
@@ -336,6 +348,43 @@ func (a *App) createWindow() error {
 							{Title: "创建时间", Width: 150},
 						},
 					},
+				},
+			},
+			{
+				Title:  "环境",
+				Layout: VBox{Alignment: AlignHNearVNear, Margins: mg(12, 12, 12, 12), Spacing: 8},
+				Children: []Widget{
+					Composite{
+						Layout: HBox{MarginsZero: true, Spacing: 8},
+						Children: []Widget{
+							Label{Text: "各节点构建工具链探测（来自 master /api/state，每 2 秒自动刷新）", TextColor: colGray, StretchFactor: 1, Alignment: AlignHNearVCenter},
+							PushButton{AssignTo: &a.btnEnvInstall, Text: "为所选节点安装 C/C++ 编译器", MinSize: Size{Width: 230, Height: 30}, MaxSize: Size{Width: 230, Height: 30}, OnClicked: a.onInstallCCompiler},
+						},
+					},
+					TableView{
+						AssignTo:                 &a.tvEnv,
+						StretchFactor:            1,
+						AlternatingRowBG:         true,
+						ColumnsSizable:           true,
+						LastColumnStretched:      true,
+						NotSortableByHeaderClick: true,
+						Model:                    a.envModel,
+						CellStyler:               a.envModel,
+						Columns: []TableViewColumn{
+							{Title: "节点名称", Width: 200},
+							{Title: "状态", Width: 68},
+							{Title: "C/C++", Width: 175},
+							{Title: "Go", Width: 135},
+							{Title: "Node.js", Width: 115},
+							{Title: "Python", Width: 135},
+							{Title: "Rust", Width: 125},
+							{Title: "Git", Width: 115},
+							{Title: "环境任务", Width: 260},
+						},
+					},
+					Label{Text: "缺少 C/C++ 编译器的节点（典型：没装 Visual Studio / MSVC / gcc / clang 的 Windows 机器）选中后点右上角按钮一键安装：master 在节点下一次心跳下发，节点后台下载 zig（约 75MB，自带 clang 与标准库）并自动配置到任务 PATH（cc / gcc / clang），无需重启或 sudo。", TextColor: colGray},
+					Label{AssignTo: &a.lblEnvHint, Text: "", TextColor: colGray},
+					VSpacer{},
 				},
 			},
 			{
@@ -1028,6 +1077,8 @@ func (a *App) updateTables(cfg Config, st *proto.StateView) {
 	if st == nil {
 		a.nodesModel.setRows(nil, nil)
 		a.jobsModel.setRows(nil, nil)
+		a.envModel.setRows(nil, nil)
+		a.envNodeIDs = nil
 		return
 	}
 
@@ -1086,6 +1137,214 @@ func (a *App) updateTables(cfg Config, st *proto.StateView) {
 		jobColors = append(jobColors, colors)
 	}
 	a.jobsModel.setRows(jobRows, jobColors)
+	a.updateEnvTable(cfg, st)
+}
+
+// envToolchainCols is the fixed column order for the Environment tab; IDs come
+// from internal/toolchain (catalog order: c, go, node, python, rust, git).
+var envToolchainCols = []struct {
+	ID    string
+	Title string
+}{
+	{toolchain.C, "C/C++"},
+	{toolchain.Go, "Go"},
+	{toolchain.Node, "Node.js"},
+	{toolchain.Python, "Python"},
+	{toolchain.Rust, "Rust"},
+	{toolchain.Git, "Git"},
+}
+
+func (a *App) updateEnvTable(cfg Config, st *proto.StateView) {
+	rows := make([][]interface{}, 0, len(st.Nodes))
+	colors := make([][]walk.Color, 0, len(st.Nodes))
+	ids := make([]string, 0, len(st.Nodes))
+	for i := range st.Nodes {
+		n := &st.Nodes[i]
+		online := a.isOnline(n, st)
+		name := n.Name
+		if n.Name == cfg.Name {
+			name += "（本机）"
+		}
+		stateTxt, stateCol := "○ 离线", colGray
+		if online {
+			stateTxt, stateCol = "● 在线", colGreen
+		}
+		byID := make(map[string]*proto.Toolchain, len(n.Toolchains))
+		for j := range n.Toolchains {
+			byID[n.Toolchains[j].ID] = &n.Toolchains[j]
+		}
+		row := []interface{}{name, stateTxt}
+		col := []walk.Color{colText, stateCol}
+		for _, tc := range envToolchainCols {
+			txt, c := toolchainCell(byID[tc.ID])
+			row = append(row, txt)
+			col = append(col, c)
+		}
+		taskTxt, taskCol := envTaskText(n)
+		row = append(row, taskTxt)
+		col = append(col, taskCol)
+		rows = append(rows, row)
+		colors = append(colors, col)
+		ids = append(ids, n.ID)
+	}
+	a.envNodeIDs = ids
+	a.envModel.setRows(rows, colors)
+}
+
+func toolchainCell(tc *proto.Toolchain) (string, walk.Color) {
+	if tc == nil {
+		return "未上报", colGray
+	}
+	switch {
+	case tc.Installing:
+		if tc.Progress > 0 {
+			return fmt.Sprintf("安装中 %d%%", tc.Progress), colOrange
+		}
+		return "安装中…", colOrange
+	case tc.Installed:
+		v := shortVersion(tc.Version)
+		if v == "" {
+			v = "已安装"
+		}
+		if tc.Managed {
+			v += " (cshare)"
+		}
+		return "✓ " + v, colGreen
+	case tc.Error != "":
+		return "安装失败", colRed
+	case tc.Installable:
+		return "未安装（可安装）", colOrange
+	default:
+		return "未安装", colGray
+	}
+}
+
+func envTaskText(n *proto.Node) (string, walk.Color) {
+	for i := range n.Toolchains {
+		tc := &n.Toolchains[i]
+		if tc.Installing {
+			if tc.Progress > 0 {
+				return fmt.Sprintf("正在安装 %s（%d%%）", tc.Name, tc.Progress), colOrange
+			}
+			return "正在安装 " + tc.Name + "…", colOrange
+		}
+	}
+	for i := range n.Toolchains {
+		tc := &n.Toolchains[i]
+		if tc.Error != "" && !tc.Installed {
+			return "失败：" + tc.Error, colRed
+		}
+	}
+	if len(n.EnvPending) > 0 {
+		return "排队等待节点接收：" + strings.Join(n.EnvPending, ", "), colOrange
+	}
+	return "—", colGray
+}
+
+func shortVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if i := strings.IndexAny(v, "\r\n"); i >= 0 {
+		v = strings.TrimSpace(v[:i])
+	}
+	r := []rune(v)
+	if len(r) > 26 {
+		return string(r[:25]) + "…"
+	}
+	return v
+}
+
+func (a *App) setEnvHint(msg string, color walk.Color) {
+	if a.lblEnvHint == nil {
+		return
+	}
+	_ = a.lblEnvHint.SetText(msg)
+	a.lblEnvHint.SetTextColor(color)
+}
+
+func (a *App) onInstallCCompiler() {
+	if !a.envBusy.CompareAndSwap(false, true) {
+		return
+	}
+	fail := func(msg string, c walk.Color) {
+		a.envBusy.Store(false)
+		a.setEnvHint(msg, c)
+	}
+	idx := -1
+	if a.tvEnv != nil {
+		idx = a.tvEnv.CurrentIndex()
+	}
+	if idx < 0 || idx >= len(a.envNodeIDs) {
+		fail("请先在列表中选择一个节点。", colOrange)
+		return
+	}
+	if a.state == nil {
+		fail("暂未获取到集群状态，请稍后再试。", colOrange)
+		return
+	}
+	var node *proto.Node
+	for i := range a.state.Nodes {
+		if a.state.Nodes[i].ID == a.envNodeIDs[idx] {
+			node = &a.state.Nodes[i]
+			break
+		}
+	}
+	if node == nil {
+		fail("节点已不在集群列表中，请刷新后重试。", colOrange)
+		return
+	}
+	nodeID, nodeName := node.ID, node.Name
+	for i := range node.Toolchains {
+		tc := &node.Toolchains[i]
+		if tc.ID == toolchain.C {
+			if tc.Installed {
+				fail("节点「"+nodeName+"」已检测到 C/C++ 编译器，无需安装。", colGreen)
+				return
+			}
+			if tc.Installing {
+				fail("节点「"+nodeName+"」正在安装 "+tc.Name+"，请等待完成。", colOrange)
+				return
+			}
+		}
+	}
+	if node.OS == "" || node.Arch == "" || !toolchain.AutoInstallSupported(toolchain.C, node.OS, node.Arch) {
+		plat := node.OS + "/" + node.Arch
+		if node.OS == "" || node.Arch == "" {
+			plat = "未知平台"
+		}
+		fail("节点「"+nodeName+"」（"+plat+"）暂不支持自动安装 C/C++ 编译器。", colRed)
+		return
+	}
+	cfg := a.getConfig()
+	ep := a.getEndpoint()
+	if cfg.Mode == modeMaster {
+		ep = endpoint{URL: "http://127.0.0.1:" + listenPort(cfg.Listen), Token: cfg.Token}
+	}
+	if ep.URL == "" {
+		fail("尚未发现 master，无法下发安装请求。", colRed)
+		return
+	}
+	a.setEnvHint("正在向节点「"+nodeName+"」下发安装请求…", colGray)
+	if a.btnEnvInstall != nil {
+		a.btnEnvInstall.SetEnabled(false)
+	}
+	go func() {
+		err := installToolchain(ep.URL, ep.Token, nodeID, toolchain.C)
+		if a.quitting.Load() {
+			return
+		}
+		a.mw.Synchronize(func() {
+			a.envBusy.Store(false)
+			if a.btnEnvInstall != nil {
+				a.btnEnvInstall.SetEnabled(true)
+			}
+			if err != nil {
+				a.setEnvHint("下发安装失败："+err.Error(), colRed)
+			} else {
+				a.setEnvHint("已向节点「"+nodeName+"」下发 C/C++ 编译器安装请求：节点接收后会在后台下载 zig（约 75MB）并自动配置，进度见列表。", colGreen)
+			}
+			a.refreshAsync()
+		})
+	}()
 }
 
 func jobStatus(s string) (string, walk.Color) {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,6 +87,46 @@ func normalizeMasterURL(raw string) (string, error) {
 		}
 	}
 	return u.Scheme + "://" + host + ":" + port, nil
+}
+
+// installToolchain queues a toolchain installation on nodeID (currently "c"
+// → zig compiler bundle). Master delivers the request on the node's next
+// heartbeat; progress is reported via nodes[].toolchains in /api/state.
+func installToolchain(baseURL, token, nodeID, tc string) error {
+	if baseURL == "" {
+		return errors.New("Master 地址为空")
+	}
+	body, _ := json.Marshal(map[string]string{"toolchain": tc})
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/nodes/"+url.PathEscape(nodeID)+"/env/install", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("X-CShare-Token", token)
+	}
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&e)
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			return errors.New("口令校验失败（401）")
+		case http.StatusServiceUnavailable:
+			return errors.New("集群正在选举 leader，请稍候重试")
+		}
+		if e.Error != "" {
+			return errors.New(e.Error)
+		}
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // fetchState reads /api/state from the master, authenticating with the token header.

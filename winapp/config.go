@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"cshare/internal/hostname"
 )
 
 const (
@@ -56,8 +58,8 @@ func serviceLogPath(mode string) string {
 }
 
 func defaultNodeName() string {
-	if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
-		return strings.TrimSpace(h)
+	if h := strings.TrimSpace(hostname.Friendly()); h != "" {
+		return h
 	}
 	return "win-pc"
 }

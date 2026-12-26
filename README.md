@@ -68,6 +68,23 @@ cd cshare
 本机已安装：`~/Applications/cshare-topbar.app`，并把 CLI 拷到 `~/.local/bin/cshare`（终端可直接 `cshare status` / `cshare run -- ...`）。
 重新构建 app + dmg：`./macapp/build.sh`（需要 Xcode 命令行工具；源码在 `macapp/main.swift`、`macapp/Info.plist`、`macapp/cshare.icns`）。
 
+## Windows 管理面板（cshare-panel.exe / 安装包）
+
+`dist/cshare-windows-setup.exe` 是 Windows 安装包（x64，默认按当前用户安装、无需管理员），包含管理面板 `cshare-panel.exe` 与命令行 `cshare-cli.exe`。
+安装完成后自动启动「cshare 管理面板」，并创建开始菜单和桌面快捷方式；也可以随时从开始菜单打开。
+
+- **免密自动加入集群（默认，零配置）**：首次打开无需任何设置即自动启动内置 `cshare master`（监听 `:7979`，无口令开放模式），通过局域网 UDP 7978 与其他 master 自动发现并选举 leader：被选为 **Leader** 时统一调度，否则自动作为 **Follower** 接入 leader 并贡献本机算力，本机看板照常显示全局状态并可逐核勾选本机算力
+- **角色**：默认「自动加入集群（Master）」；也可在「设置」切换为「纯工作节点（Agent）」——不参与选举、不提供看板，自动发现并加入 leader 并采用发现应答里的集群口令完成自动认证（免密）
+- **概览**：集群角色（Leader / Follower → leader 名称与地址）、在线节点、总槽位、运行中 / 排队中 / 已完成 / 失败统计，本机服务与节点负载，每 2 秒自动刷新（选举期间 503 自动等待重试）
+- **设置**（均为可选覆盖）：监听地址（默认 `:7979`）、口令 Token 留空 = 免密 / 自动认证、节点名称（默认主机名）、并发槽位（留空 = 调度中心全部核心、工作节点核数-1）、Master 模式下本机是否同时作为 worker（默认开启）；保存并应用后立即重启服务生效
+- **节点 / 任务**：集群节点列表与任务批次进度列表
+- **日志**：查看当前服务日志（`~/.cshare/logs/master.log` 或 `agent.log`），可用记事本打开
+- **打开 Web 看板**：一键打开本机 `http://127.0.0.1:7979/` 全局看板（follower 自动代理到 leader；Agent 模式自动带上发现到的地址与口令）
+- 关闭窗口时最小化到系统托盘，服务继续在后台运行；托盘菜单选择「退出」才会停止服务（退出或强杀面板时自动结束内置 `cshare-cli.exe`，不留孤儿进程）；再次启动会唤起已有窗口
+- 配置存 `~/.cshare/app.json`（与 macOS 菜单栏应用共用格式）；支持 `CSHARE_HOME` 环境变量覆盖数据目录
+
+重新构建：`.\winapp\build.ps1`（需要 Go 1.22+ 与 Inno Setup 6；只构建两个 exe 加 `-SkipInstaller`）。源码在 `winapp/`，安装包脚本在 `winapp/installer/cshare.iss`。
+
 ## 快速开始（每台机器跑同样的程序）
 
 不再需要预先指定哪台是 master：**每台机器都运行 `cshare master`**（或打开 `cshare-topbar.app`），局域网 UDP 自动发现后会选出一个 leader 统一调度，其余机器自动作为 follower 把本机算力接入。任意一台机器都能提交任务和查看看板。
@@ -320,6 +337,15 @@ cshare/
 │   ├── discovery/              局域网 UDP 7978 自动发现（master 应答，agent/CLI 探测）
 │   ├── agent/                  工作节点（注册/心跳/拉任务/执行/打包产物；bundle.go 解压缓存、proc_*.go 杀进程树）
 │   └── cli/                    客户端命令实现（run.go / status.go / client.go）
+├── macapp/                     macOS 菜单栏应用（SwiftUI，构建 cshare.app / dmg）
+├── winapp/                     Windows 管理面板（Go + walk，原生 Win32 GUI）
+│   ├── main.go / ui.go         入口与界面（概览 / 节点 / 任务 / 设置 / 日志 / 托盘）
+│   ├── config.go               读写 ~/.cshare/app.json，生成 cshare 服务命令行
+│   ├── process.go              启动/停止 cshare-cli.exe（Job Object 随面板退出自动结束）
+│   ├── api.go                  局域网自动发现（复用 internal/discovery）+ 轮询 master /api/state
+│   ├── app.manifest / app.ico  清单与图标（rsrc 生成的 rsrc_windows_amd64.syso）
+│   ├── build.ps1               构建面板 + CLI + 安装包
+│   └── installer/cshare.iss    Inno Setup 安装包脚本
 ├── build.sh                    交叉编译四个平台到 dist/
 ├── dist/                       已构建好的二进制
 └── README.md

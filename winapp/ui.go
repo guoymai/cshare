@@ -1,0 +1,1210 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lxn/walk"
+	. "github.com/lxn/walk/declarative"
+
+	"cshare/internal/proto"
+)
+
+const (
+	tabOverview = iota
+	tabNodes
+	tabJobs
+	tabSettings
+	tabLogs
+)
+
+var (
+	colTitle   = walk.RGB(22, 74, 140)
+	colPrimary = walk.RGB(24, 104, 188)
+	colText    = walk.RGB(34, 40, 48)
+	colGray    = walk.RGB(108, 116, 128)
+	colGreen   = walk.RGB(22, 140, 76)
+	colOrange  = walk.RGB(196, 112, 16)
+	colRed     = walk.RGB(198, 50, 50)
+)
+
+const nodeOnlineWindowMS = 30_000
+
+func mg(l, t, r, b int) Margins { return Margins{Left: l, Top: t, Right: r, Bottom: b} }
+
+// tableModel is a simple string-grid walk.TableModel with optional per-cell colors.
+type tableModel struct {
+	walk.TableModelBase
+	rows   [][]interface{}
+	colors [][]walk.Color
+}
+
+func (m *tableModel) RowCount() int { return len(m.rows) }
+
+func (m *tableModel) Value(row, col int) interface{} {
+	if row < 0 || row >= len(m.rows) || col < 0 || col >= len(m.rows[row]) {
+		return ""
+	}
+	return m.rows[row][col]
+}
+
+func (m *tableModel) StyleCell(style *walk.CellStyle) {
+	row, col := style.Row(), style.Col()
+	if row >= 0 && row < len(m.colors) && col >= 0 && col < len(m.colors[row]) {
+		if c := m.colors[row][col]; c != 0 {
+			style.TextColor = c
+		}
+	}
+}
+
+func (m *tableModel) setRows(rows [][]interface{}, colors [][]walk.Color) {
+	m.rows = rows
+	m.colors = colors
+	m.PublishRowsReset()
+}
+
+// App holds the control panel state.
+type App struct {
+	mw   *walk.MainWindow
+	tabs *walk.TabWidget
+
+	cfgMu sync.Mutex
+	cfg   Config
+
+	// 最近一次解析出的 master 端点（免密自动加入时由局域网发现得到）
+	epMu sync.Mutex
+	ep   endpoint
+
+	proc ProcManager
+
+	// header
+	lblStatus *walk.Label
+	lblSub    *walk.Label
+	lblInfo   *walk.Label
+	btnToggle *walk.PushButton
+	btnDash   *walk.PushButton
+	btnLog    *walk.PushButton
+
+	// overview
+	statLabels   [6]*walk.Label
+	lblSvcRole   *walk.Label
+	lblSvcTarget *walk.Label
+	lblSvcProc   *walk.Label
+	lblOwnNode   *walk.Label
+
+	// tables
+	nodesModel *tableModel
+	jobsModel  *tableModel
+	tvNodes    *walk.TableView
+	tvJobs     *walk.TableView
+
+	// settings
+	rbAgent     *walk.RadioButton
+	rbMaster    *walk.RadioButton
+	leMaster    *walk.LineEdit
+	leListen    *walk.LineEdit
+	leToken     *walk.LineEdit
+	leName      *walk.LineEdit
+	leSlots     *walk.LineEdit
+	cbWorker    *walk.CheckBox
+	btnApply    *walk.PushButton
+	lblFormHint *walk.Label
+
+	// logs
+	lblLogPath *walk.Label
+	logView    *walk.TextEdit
+	logSig     string
+
+	// tray
+	notify        *walk.NotifyIcon
+	trayToggle    *walk.Action
+	trayHintShown bool
+
+	// runtime UI state
+	state    *proto.StateView
+	stateErr error
+	exitMsg  string
+
+	quitting   atomic.Bool
+	refreshing atomic.Bool
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+}
+
+func (a *App) getConfig() Config {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg
+}
+
+func (a *App) setConfig(c Config) {
+	a.cfgMu.Lock()
+	a.cfg = c
+	a.cfgMu.Unlock()
+}
+
+func (a *App) getEndpoint() endpoint {
+	a.epMu.Lock()
+	defer a.epMu.Unlock()
+	return a.ep
+}
+
+func (a *App) setEndpoint(ep endpoint) {
+	a.epMu.Lock()
+	a.ep = ep
+	a.epMu.Unlock()
+}
+
+func (a *App) createWindow() error {
+	a.nodesModel = &tableModel{}
+	a.jobsModel = &tableModel{}
+
+	baseFont := Font{Family: "Microsoft YaHei UI", PointSize: 9}
+	titleFont := Font{Family: "Microsoft YaHei UI", PointSize: 16, Bold: true}
+	statusFont := Font{Family: "Microsoft YaHei UI", PointSize: 11, Bold: true}
+	statFont := Font{Family: "Microsoft YaHei UI", PointSize: 18, Bold: true}
+	monoFont := Font{Family: "Consolas", PointSize: 9}
+
+	statCard := func(title string, lbl **walk.Label) GroupBox {
+		return GroupBox{
+			Title:         title,
+			StretchFactor: 1,
+			MinSize:       Size{Width: 120, Height: 78},
+			Layout:        VBox{Alignment: AlignHNearVNear, Margins: mg(12, 6, 12, 8), Spacing: 0},
+			Children: []Widget{
+				Label{AssignTo: lbl, Text: "—", Font: statFont, TextColor: colPrimary},
+			},
+		}
+	}
+
+	fieldRow := func(label string, field Widget) Composite {
+		return Composite{
+			Layout: HBox{MarginsZero: true, Spacing: 10},
+			Children: []Widget{
+				Label{
+					Text:          label,
+					MinSize:       Size{Width: 96, Height: 26},
+					Alignment:     AlignHFarVCenter,
+					TextAlignment: AlignFar,
+					TextColor:     colText,
+				},
+				field,
+			},
+		}
+	}
+
+	header := Composite{
+		Background: SolidColorBrush{Color: walk.RGB(255, 255, 255)},
+		MinSize:    Size{Height: 68},
+		Layout:     HBox{Margins: mg(16, 10, 16, 10), Spacing: 8},
+		Children: []Widget{
+			Composite{
+				Layout: VBox{MarginsZero: true, Spacing: 3},
+				Children: []Widget{
+					Label{Text: appTitle, Font: titleFont, TextColor: colTitle},
+					Label{Text: "局域网 CPU 算力共享 · 工作节点与调度中心管理", TextColor: colGray},
+				},
+			},
+			HSpacer{},
+			Composite{
+				Layout: VBox{MarginsZero: true, Spacing: 3},
+				Children: []Widget{
+					Label{AssignTo: &a.lblStatus, Text: "● 未启动", Font: statusFont, TextColor: colGray, TextAlignment: AlignFar},
+					Label{AssignTo: &a.lblSub, Text: "免密自动发现并加入", TextColor: colGray, TextAlignment: AlignFar},
+				},
+			},
+		},
+	}
+
+	actionBar := Composite{
+		Alignment: AlignHNearVNear, Layout: HBox{Margins: mg(14, 10, 14, 6), Spacing: 8},
+		Children: []Widget{
+			PushButton{AssignTo: &a.btnToggle, Text: "启动服务", MinSize: Size{Width: 104, Height: 32}, OnClicked: a.onToggleService},
+			PushButton{AssignTo: &a.btnDash, Text: "打开 Web 看板", MinSize: Size{Width: 128, Height: 32}, OnClicked: a.onOpenDashboard},
+			PushButton{AssignTo: &a.btnLog, Text: "查看日志", MinSize: Size{Width: 96, Height: 32}, OnClicked: a.onOpenLogFile},
+			HSpacer{},
+			Label{AssignTo: &a.lblInfo, Text: "", TextColor: colGray, Alignment: AlignHFarVCenter, TextAlignment: AlignFar},
+		},
+	}
+
+	tabs := TabWidget{
+		AssignTo:      &a.tabs,
+		StretchFactor: 1,
+		Pages: []TabPage{
+			{
+				Title:  "概览",
+				Layout: VBox{Alignment: AlignHNearVNear, Margins: mg(12, 12, 12, 12), Spacing: 10},
+				Children: []Widget{
+					Composite{
+						Alignment: AlignHNearVNear,
+						MinSize:   Size{Width: 860},
+						Layout:    HBox{MarginsZero: true, Spacing: 10},
+						Children: []Widget{
+							statCard("在线节点", &a.statLabels[0]),
+							statCard("总槽位", &a.statLabels[1]),
+							statCard("运行中", &a.statLabels[2]),
+							statCard("排队中", &a.statLabels[3]),
+							statCard("已完成", &a.statLabels[4]),
+							statCard("失败", &a.statLabels[5]),
+						},
+					},
+					GroupBox{
+						Title:   "本机服务",
+						MinSize: Size{Width: 860},
+						Layout:  VBox{Alignment: AlignHNearVNear, Margins: mg(12, 10, 12, 10), Spacing: 7},
+						Children: []Widget{
+							Label{AssignTo: &a.lblSvcRole, Text: "角色：—", TextColor: colText},
+							Label{AssignTo: &a.lblSvcTarget, Text: "目标：—", TextColor: colText},
+							Label{AssignTo: &a.lblSvcProc, Text: "进程：未启动", TextColor: colText},
+							Label{AssignTo: &a.lblOwnNode, Text: "本机节点：—", TextColor: colText},
+						},
+					},
+					GroupBox{
+						Title:   "使用提示",
+						MinSize: Size{Width: 860},
+						Layout:  VBox{Alignment: AlignHNearVNear, Margins: mg(12, 10, 12, 10), Spacing: 4},
+						Children: []Widget{
+							Label{Text: "1. 默认「自动加入集群」（免密）：本机运行 master，与局域网内其他 cshare master 自动发现并选举 leader；被选为 leader 时统一调度，否则自动作为 follower 接入 leader 并贡献本机算力，无需任何配置。", TextColor: colGray},
+							Label{Text: "2. 在「设置」可切换为纯工作节点（Agent，不参与选举、不提供看板）或调整口令/监听地址；口令留空 = 免密开放模式，填写口令则发现应答携带口令供自动认证。", TextColor: colGray},
+							Label{Text: "3. 「打开 Web 看板」打开本机 http://127.0.0.1:7979/ 全局看板（follower 自动代理到 leader），可查看节点负载、任务进度并勾选本机参与调度的 CPU 核心。", TextColor: colGray},
+							Label{Text: "4. 关闭窗口时面板最小化到系统托盘，服务继续在后台运行；在托盘菜单选择「退出」才会停止服务。", TextColor: colGray},
+						},
+					},
+					VSpacer{},
+				},
+			},
+			{
+				Title:  "节点",
+				Layout: VBox{Alignment: AlignHNearVNear, Margins: mg(12, 12, 12, 12), Spacing: 8},
+				Children: []Widget{
+					Label{Text: "集群节点（来自 master /api/state，每 2 秒自动刷新）", TextColor: colGray},
+					TableView{
+						AssignTo:                 &a.tvNodes,
+						StretchFactor:            1,
+						AlternatingRowBG:         true,
+						ColumnsSizable:           true,
+						LastColumnStretched:      true,
+						NotSortableByHeaderClick: true,
+						Model:                    a.nodesModel,
+						CellStyler:               a.nodesModel,
+						Columns: []TableViewColumn{
+							{Title: "节点名称", Width: 190},
+							{Title: "状态", Width: 86},
+							{Title: "池", Width: 140},
+							{Title: "槽位（运行/总）", Width: 120},
+							{Title: "CPU", Width: 72},
+							{Title: "内存（已用/总）", Width: 150},
+							{Title: "核数", Width: 60},
+							{Title: "最后心跳", Width: 110},
+						},
+					},
+				},
+			},
+			{
+				Title:  "任务",
+				Layout: VBox{Alignment: AlignHNearVNear, Margins: mg(12, 12, 12, 12), Spacing: 8},
+				Children: []Widget{
+					Label{Text: "任务批次（来自 master /api/state，每 2 秒自动刷新）", TextColor: colGray},
+					TableView{
+						AssignTo:                 &a.tvJobs,
+						StretchFactor:            1,
+						AlternatingRowBG:         true,
+						ColumnsSizable:           true,
+						LastColumnStretched:      true,
+						NotSortableByHeaderClick: true,
+						Model:                    a.jobsModel,
+						CellStyler:               a.jobsModel,
+						Columns: []TableViewColumn{
+							{Title: "批次 ID", Width: 130},
+							{Title: "名称", Width: 320},
+							{Title: "状态", Width: 90},
+							{Title: "进度（完成/总数）", Width: 130},
+							{Title: "运行", Width: 56},
+							{Title: "排队", Width: 56},
+							{Title: "失败", Width: 56},
+							{Title: "创建时间", Width: 150},
+						},
+					},
+				},
+			},
+			{
+				Title:  "设置",
+				Layout: VBox{Alignment: AlignHNearVNear, Margins: mg(12, 12, 12, 12), Spacing: 10},
+				Children: []Widget{
+					GroupBox{
+						Title:   "运行角色",
+						MinSize: Size{Width: 860},
+						Layout:  VBox{Alignment: AlignHNearVNear, Margins: mg(12, 10, 12, 10), Spacing: 6},
+						Children: []Widget{
+							RadioButton{AssignTo: &a.rbMaster, Text: "自动加入集群（Master，推荐/默认）：本机运行 master，自动选举或跟随 leader 并贡献算力，提供本机看板（免密）", OnClicked: a.onRoleChanged},
+							RadioButton{AssignTo: &a.rbAgent, Text: "纯工作节点（Agent）：不参与选举、不提供看板，免密自动发现并加入 leader 贡献算力", OnClicked: a.onRoleChanged},
+						},
+					},
+					GroupBox{
+						Title:   "连接与节点",
+						MinSize: Size{Width: 860},
+						Layout:  VBox{Alignment: AlignHNearVNear, Margins: mg(12, 10, 12, 10), Spacing: 8},
+						Children: []Widget{
+							fieldRow("Master 地址", LineEdit{AssignTo: &a.leMaster, CueBanner: "留空 = 自动发现并加入（免密）；也可手动填写 http://192.168.1.20:7979", StretchFactor: 1}),
+							fieldRow("监听地址", LineEdit{AssignTo: &a.leListen, CueBanner: ":7979（仅调度中心使用）", StretchFactor: 1}),
+							fieldRow("口令 Token", LineEdit{AssignTo: &a.leToken, CueBanner: "留空 = 免密（自动采用 master 发现应答中的口令）；仅需强制校验时填写", StretchFactor: 1}),
+							fieldRow("节点名称", LineEdit{AssignTo: &a.leName, CueBanner: "留空默认使用本机主机名", StretchFactor: 1}),
+							fieldRow("并发槽位", LineEdit{AssignTo: &a.leSlots, CueBanner: "留空 = 自动（调度中心 = 全部核心，工作节点 = 核数-1）；等于核数即全核参与", StretchFactor: 1}),
+							CheckBox{AssignTo: &a.cbWorker, Text: "本机同时作为工作节点加入调度（Master 模式默认开启，勾选对应 --worker）"},
+							Label{Text: "自动加入模式：默认以 Master 运行并通过局域网 UDP 7978 自动发现/选举/跟随 leader（免密开放模式，口令留空即不校验）；纯 Agent 模式不填 Master 地址时同样会自动发现 leader 并采用发现应答中的口令完成自动认证。", TextColor: colGray},
+						},
+					},
+					Composite{
+						Layout: HBox{MarginsZero: true, Spacing: 12},
+						Children: []Widget{
+							PushButton{AssignTo: &a.btnApply, Text: "保存并应用", MinSize: Size{Width: 120, Height: 32}, MaxSize: Size{Width: 120, Height: 32}, OnClicked: a.onSaveAndApply},
+							Label{AssignTo: &a.lblFormHint, Text: "", StretchFactor: 1, Alignment: AlignHNearVCenter, TextColor: colGray},
+						},
+					},
+					Label{Text: "保存后配置写入 ~/.cshare/app.json（与 macOS 菜单栏应用共用同一份配置格式）；若服务正在运行会自动重启使其生效。", TextColor: colGray},
+					VSpacer{},
+				},
+			},
+			{
+				Title:  "日志",
+				Layout: VBox{Alignment: AlignHNearVNear, Margins: mg(12, 12, 12, 12), Spacing: 8},
+				Children: []Widget{
+					Composite{
+						Layout: HBox{MarginsZero: true, Spacing: 8},
+						Children: []Widget{
+							Label{AssignTo: &a.lblLogPath, Text: "日志：—", TextColor: colGray, StretchFactor: 1, Alignment: AlignHNearVCenter},
+							PushButton{Text: "刷新", MinSize: Size{Width: 72, Height: 28}, OnClicked: func() { a.refreshLog(true) }},
+							PushButton{Text: "用记事本打开", MinSize: Size{Width: 110, Height: 28}, OnClicked: a.onOpenLogFile},
+						},
+					},
+					TextEdit{
+						AssignTo:      &a.logView,
+						StretchFactor: 1,
+						ReadOnly:      true,
+						VScroll:       true,
+						HScroll:       true,
+						Font:          monoFont,
+						TextColor:     colText,
+					},
+				},
+			},
+		},
+	}
+
+	icon := walk.IconApplication()
+	mwDecl := MainWindow{
+		AssignTo: &a.mw,
+		Title:    appTitle,
+		Icon:     icon,
+		Font:     baseFont,
+		Size:     Size{Width: 1060, Height: 730},
+		MinSize:  Size{Width: 920, Height: 640},
+		Layout:   VBox{MarginsZero: true, Spacing: 0},
+		Children: []Widget{header, actionBar, tabs},
+	}
+	if err := mwDecl.Create(); err != nil {
+		return err
+	}
+
+	a.proc.onExit = func(code int, expected bool) {
+		if expected || a.quitting.Load() {
+			return
+		}
+		a.mw.Synchronize(func() {
+			a.exitMsg = fmt.Sprintf("服务进程已退出（退出码 %d），详情请查看「日志」", code)
+			a.updateHeader()
+			a.refreshAsync()
+		})
+	}
+
+	a.mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
+		if a.quitting.Load() {
+			return
+		}
+		*canceled = true
+		a.hideToTray()
+	})
+
+	a.setupTray()
+	return nil
+}
+
+// tvNodes/tvJobs are declared here to keep the struct literal above readable.
+// (They are filled in by the builder via reflection-free AssignTo.)
+func (a *App) setupTray() {
+	ni, err := walk.NewNotifyIcon(a.mw)
+	if err != nil {
+		return
+	}
+	a.notify = ni
+	if icon := walk.IconApplication(); icon != nil {
+		_ = ni.SetIcon(icon)
+	}
+	_ = ni.SetToolTip(appTitle)
+
+	menu := ni.ContextMenu()
+	add := func(text string, fn func()) *walk.Action {
+		act := walk.NewAction()
+		_ = act.SetText(text)
+		act.Triggered().Attach(fn)
+		_ = menu.Actions().Add(act)
+		return act
+	}
+	add("显示管理面板", a.showWindow)
+	add("打开 Web 看板", a.onOpenDashboard)
+	add("查看日志", a.onOpenLogFile)
+	_ = menu.Actions().Add(walk.NewSeparatorAction())
+	a.trayToggle = add("启动服务", a.onToggleService)
+	_ = menu.Actions().Add(walk.NewSeparatorAction())
+	add("退出", a.quit)
+
+	ni.MouseUp().Attach(func(x, y int, button walk.MouseButton) {
+		if button == walk.LeftButton {
+			a.showWindow()
+		}
+	})
+	_ = ni.SetVisible(true)
+}
+
+func (a *App) showWindow() {
+	a.mw.Show()
+	_ = a.mw.Activate()
+}
+
+func (a *App) hideToTray() {
+	a.mw.Hide()
+	if !a.trayHintShown {
+		a.trayHintShown = true
+		if a.notify != nil {
+			_ = a.notify.ShowInfo(appTitle, "管理面板已最小化到系统托盘，服务继续在后台运行。点击托盘图标可重新打开。")
+		}
+	}
+}
+
+func (a *App) quit() {
+	a.quitting.Store(true)
+	a.stopOnce.Do(func() { close(a.stopCh) })
+	a.proc.Stop()
+	if a.notify != nil {
+		_ = a.notify.SetVisible(false)
+		a.notify.Dispose()
+		a.notify = nil
+	}
+	_ = a.mw.Close()
+}
+
+// --- config <-> form ---------------------------------------------------------
+
+func (a *App) loadConfigToForm() {
+	cfg := a.getConfig()
+	if cfg.Mode == modeMaster {
+		a.rbMaster.SetChecked(true)
+	} else {
+		a.rbAgent.SetChecked(true)
+	}
+	_ = a.leMaster.SetText(cfg.Master)
+	_ = a.leToken.SetText(cfg.Token)
+	_ = a.leName.SetText(cfg.Name)
+	if cfg.Slots > 0 {
+		_ = a.leSlots.SetText(strconv.Itoa(cfg.Slots))
+	} else {
+		_ = a.leSlots.SetText("")
+	}
+	_ = a.leListen.SetText(cfg.Listen)
+	a.cbWorker.SetChecked(!cfg.NoWorker)
+	a.updateSettingsEnabled()
+}
+
+func (a *App) updateSettingsEnabled() {
+	isMaster := a.rbMaster.Checked()
+	a.leMaster.SetEnabled(!isMaster)
+	a.leListen.SetEnabled(isMaster)
+	a.cbWorker.SetEnabled(isMaster)
+}
+
+func (a *App) onRoleChanged() {
+	a.updateSettingsEnabled()
+	if a.rbMaster.Checked() {
+		a.setFormHint("自动加入集群模式：本机运行 master 并参与局域网选举（Leader 统一调度 / Follower 自动接入），口令留空 = 免密开放模式。", colGray)
+	} else {
+		a.setFormHint("纯工作节点模式：Master 地址留空 = 免密自动发现并加入 leader；也可手动填写地址与口令。", colGray)
+	}
+}
+
+func (a *App) setFormHint(msg string, color walk.Color) {
+	_ = a.lblFormHint.SetText(msg)
+	a.lblFormHint.SetTextColor(color)
+}
+
+func (a *App) readForm() (Config, error) {
+	cur := a.getConfig()
+	mode := modeAgent
+	if a.rbMaster.Checked() {
+		mode = modeMaster
+	}
+	master, err := normalizeMaster(a.leMaster.Text())
+	if err != nil {
+		return Config{}, fmt.Errorf("Master 地址无效：%v", err)
+	}
+	// 工作节点允许 Master 为空：即免密自动发现并加入模式。
+	listen := cur.Listen
+	if mode == modeMaster {
+		listen, err = normalizeListen(a.leListen.Text())
+		if err != nil {
+			return Config{}, fmt.Errorf("监听地址无效：%v", err)
+		}
+	} else if l, err := normalizeListen(a.leListen.Text()); err == nil {
+		listen = l
+	}
+	slots := 0
+	if s := strings.TrimSpace(a.leSlots.Text()); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return Config{}, errors.New("并发槽位需为 0 或正整数（留空 = 自动：调度中心全部核心，工作节点核数-1）")
+		}
+		slots = n
+	}
+	name := strings.TrimSpace(a.leName.Text())
+	if name == "" {
+		name = defaultNodeName()
+	}
+	cfg := Config{
+		Mode:     mode,
+		Master:   master,
+		Token:    strings.TrimSpace(a.leToken.Text()),
+		Name:     name,
+		Slots:    slots,
+		Listen:   listen,
+		NoWorker: !a.cbWorker.Checked(),
+	}
+	return normalizeConfig(cfg), nil
+}
+
+func (a *App) onSaveAndApply() {
+	cfg, err := a.readForm()
+	if err != nil {
+		a.setFormHint(err.Error(), colRed)
+		return
+	}
+	if err := saveConfig(cfg); err != nil {
+		a.setFormHint("保存配置失败："+err.Error(), colRed)
+		return
+	}
+	a.setConfig(cfg)
+	a.setEndpoint(endpoint{})
+	a.loadConfigToForm()
+
+	if a.proc.Running() {
+		a.proc.Stop()
+	}
+	a.exitMsg = ""
+	a.startService()
+	a.setFormHint("已保存并应用，服务已启动。可在「概览」查看运行状态。", colGreen)
+	a.tabs.SetCurrentIndex(tabOverview)
+}
+
+// --- actions -----------------------------------------------------------------
+
+func (a *App) onToggleService() {
+	if a.proc.Running() {
+		a.proc.Stop()
+		a.exitMsg = ""
+		a.updateHeader()
+		a.refreshAsync()
+		a.refreshLog(false)
+		return
+	}
+	a.startService()
+}
+
+func (a *App) startService() {
+	cfg := a.getConfig()
+	a.exitMsg = ""
+	if err := a.proc.Start(cliPath(), serviceLogPath(cfg.Mode), cfg.serviceArgs()); err != nil {
+		a.exitMsg = err.Error()
+		a.updateHeader()
+		walk.MsgBox(a.mw, appTitle, err.Error(), walk.MsgBoxIconError)
+		return
+	}
+	a.updateHeader()
+	a.refreshAsync()
+	a.refreshLog(true)
+}
+
+func (a *App) onOpenDashboard() {
+	cfg := a.getConfig()
+	if cfg.Mode == modeMaster {
+		a.openEndpoint(endpoint{URL: "http://127.0.0.1:" + listenPort(cfg.Listen), Token: cfg.Token})
+		return
+	}
+	ep := a.getEndpoint()
+	if cfg.Master != "" {
+		tok := cfg.Token
+		if tok == "" && ep.URL == cfg.Master {
+			tok = ep.Token // 自动认证得到的口令
+		}
+		a.openEndpoint(endpoint{URL: cfg.Master, Token: tok})
+		return
+	}
+	if ep.URL != "" {
+		a.openEndpoint(ep)
+		return
+	}
+	// 免密自动加入：还没解析到 master 时现场做一次局域网发现
+	go func() {
+		ep, err := resolveEndpoint(cfg)
+		if a.quitting.Load() {
+			return
+		}
+		if err == nil && ep.URL != "" {
+			a.setEndpoint(ep)
+			a.mw.Synchronize(func() { a.openEndpoint(ep) })
+			a.refreshAsync()
+			return
+		}
+		msg := "未发现局域网内的调度中心，请确认对方已启动 cshare master（自动发现 UDP 7978）后重试。"
+		if err != nil {
+			msg += "\n\n" + err.Error()
+		}
+		a.mw.Synchronize(func() { walk.MsgBox(a.mw, appTitle, msg, walk.MsgBoxIconWarning) })
+	}()
+}
+
+func (a *App) openEndpoint(ep endpoint) {
+	if ep.URL == "" {
+		return
+	}
+	u := ep.URL + "/"
+	if ep.Token != "" {
+		u += "?token=" + url.QueryEscape(ep.Token)
+	}
+	if err := openURL(u); err != nil {
+		walk.MsgBox(a.mw, appTitle, "无法打开浏览器："+err.Error(), walk.MsgBoxIconError)
+	}
+}
+
+func (a *App) onOpenLogFile() {
+	path := serviceLogPath(a.getConfig().Mode)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	if _, err := os.Stat(path); err != nil {
+		_ = os.WriteFile(path, []byte("（暂无日志：服务尚未启动）\n"), 0o644)
+	}
+	cmd := exec.Command("notepad.exe", path)
+	if err := cmd.Start(); err != nil {
+		walk.MsgBox(a.mw, appTitle, "无法打开日志文件："+err.Error(), walk.MsgBoxIconError)
+	}
+}
+
+func openURL(u string) error {
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	return cmd.Start()
+}
+
+// --- polling & rendering -----------------------------------------------------
+
+func (a *App) startPoller() {
+	go func() {
+		a.refreshAsync()
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-a.stopCh:
+				return
+			case <-t.C:
+				a.refreshAsync()
+			}
+		}
+	}()
+}
+
+func (a *App) refreshAsync() {
+	if !a.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.refreshing.Store(false)
+		cfg := a.getConfig()
+		var (
+			st  *proto.StateView
+			err error
+			ep  endpoint
+		)
+		switch {
+		case !a.proc.Running():
+			err = errors.New("服务未启动")
+			ep = a.getEndpoint()
+		case cfg.Mode == modeMaster:
+			ep = endpoint{URL: "http://127.0.0.1:" + listenPort(cfg.Listen), Token: cfg.Token}
+			st, err = fetchState(ep.URL, ep.Token)
+		default:
+			rp, rerr := resolveEndpoint(cfg)
+			if rerr != nil || rp.URL == "" {
+				err = rerr
+				if err == nil {
+					err = errors.New("未在局域网发现 cshare master（UDP 7978）")
+				}
+				ep = endpoint{Auto: cfg.Master == ""}
+			} else {
+				ep = rp
+				st, err = fetchState(ep.URL, ep.Token)
+			}
+		}
+		if a.quitting.Load() {
+			return
+		}
+		a.setEndpoint(ep)
+		a.mw.Synchronize(func() {
+			if a.quitting.Load() {
+				return
+			}
+			a.state = st
+			a.stateErr = err
+			a.applyState()
+		})
+	}()
+}
+
+func (a *App) applyState() {
+	cfg := a.getConfig()
+	st := a.state
+
+	if st != nil {
+		s := st.Stats
+		_ = a.statLabels[0].SetText(fmt.Sprintf("%d / %d", s.OnlineNodes, s.Nodes))
+		_ = a.statLabels[1].SetText(strconv.Itoa(s.TotalSlots))
+		_ = a.statLabels[2].SetText(strconv.Itoa(s.Running))
+		_ = a.statLabels[3].SetText(strconv.Itoa(s.Pending))
+		_ = a.statLabels[4].SetText(strconv.Itoa(s.Done))
+		_ = a.statLabels[5].SetText(strconv.Itoa(s.Failed))
+		a.statLabels[5].SetTextColor(colorIf(s.Failed > 0, colRed, colPrimary))
+		a.statLabels[2].SetTextColor(colorIf(s.Running > 0, colGreen, colPrimary))
+	} else {
+		for _, lbl := range a.statLabels {
+			_ = lbl.SetText("—")
+			lbl.SetTextColor(colPrimary)
+		}
+	}
+
+	a.updateHeader()
+	a.updateServiceDetails(cfg, st)
+	a.updateTables(cfg, st)
+	a.refreshLog(false)
+}
+
+func colorIf(cond bool, ifTrue, ifFalse walk.Color) walk.Color {
+	if cond {
+		return ifTrue
+	}
+	return ifFalse
+}
+
+func (a *App) updateHeader() {
+	cfg := a.getConfig()
+	running := a.proc.Running()
+	ep := a.getEndpoint()
+	autoMode := cfg.autoJoin()
+	var text, sub string
+	var color walk.Color
+
+	switch {
+	case !running:
+		text, color = "● 已停止", colGray
+		if a.exitMsg != "" {
+			sub, color = a.exitMsg, colRed
+		} else {
+			sub = fmt.Sprintf("%s · %s", cfg.roleLabel(), formatDuration(cfg))
+		}
+	case cfg.Mode == modeMaster:
+		if a.stateErr != nil {
+			text, sub, color = "● 自动加入中，等待调度中心就绪…", a.stateErr.Error(), colOrange
+		} else {
+			authTxt := "免密开放模式"
+			if cfg.Token != "" {
+				authTxt = "口令校验"
+			}
+			var cv *proto.ClusterView
+			if a.state != nil {
+				cv = a.state.Cluster
+			}
+			switch {
+			case cv != nil && cv.Role == "leader":
+				text, color = "● 集群 Leader · 统一调度中", colGreen
+				sub = fmt.Sprintf("127.0.0.1:%s · %s · 在线节点 %d · 总槽位 %d · 对等 master %d", listenPort(cfg.Listen), authTxt, a.state.Stats.OnlineNodes, a.state.Stats.TotalSlots, cv.Peers)
+			case cv != nil && cv.Role == "follower":
+				text, color = "● 已自动加入集群 · Follower", colGreen
+				leader := cv.LeaderName
+				if leader == "" {
+					leader = cv.LeaderURL
+				} else if cv.LeaderURL != "" {
+					leader += "（" + cv.LeaderURL + "）"
+				}
+				sub = fmt.Sprintf("Leader：%s · 在线节点 %d · 总槽位 %d", leader, a.state.Stats.OnlineNodes, a.state.Stats.TotalSlots)
+			case cv != nil && cv.Role == "candidate":
+				text, sub, color = "● 集群选举中…", "正在局域网内选举 leader", colOrange
+			default:
+				text, color = "● 调度中心运行中 · 自动加入集群", colGreen
+				sub = fmt.Sprintf("127.0.0.1:%s · %s", listenPort(cfg.Listen), authTxt)
+				if a.state != nil {
+					sub = fmt.Sprintf("127.0.0.1:%s · %s · 在线节点 %d · 总槽位 %d", listenPort(cfg.Listen), authTxt, a.state.Stats.OnlineNodes, a.state.Stats.TotalSlots)
+				}
+			}
+		}
+	case ep.URL == "":
+		text, color = "● 自动发现中，等待局域网调度中心…", colOrange
+		if a.stateErr != nil {
+			sub = a.stateErr.Error()
+		} else {
+			sub = "免密自动加入 · UDP 7978"
+		}
+	case a.stateErr != nil:
+		text, sub, color = "● 已发现 Master，等待状态就绪…", a.stateErr.Error(), colOrange
+	default:
+		if n := a.findOwnNode(cfg, a.state); n != nil && a.isOnline(n, a.state) {
+			text, color = "● 运行中 · 已在线", colGreen
+			sub = fmt.Sprintf("%s · 槽位 %d/%d · CPU %.0f%%", ep.URL, n.Running, n.Slots, n.CPUUsage)
+		} else {
+			text, sub, color = "● 已连接 Master，等待注册…", ep.URL, colOrange
+		}
+	}
+
+	_ = a.lblStatus.SetText(text)
+	a.lblStatus.SetTextColor(color)
+	_ = a.lblSub.SetText(sub)
+
+	if running {
+		_ = a.btnToggle.SetText("停止服务")
+	} else {
+		_ = a.btnToggle.SetText("启动服务")
+	}
+	a.btnDash.SetEnabled(running)
+
+	switch {
+	case cfg.Mode == modeMaster:
+		_ = a.lblInfo.SetText("本机 Web 看板：http://127.0.0.1:" + listenPort(cfg.Listen) + "/（全局视图，自动代理到 Leader）")
+	case autoMode && ep.URL != "" && ep.Token != "":
+		_ = a.lblInfo.SetText("已自动发现 Master：" + ep.URL + "（免密自动认证）")
+	case autoMode && ep.URL != "":
+		_ = a.lblInfo.SetText("已自动发现 Master：" + ep.URL + "（开放模式）")
+	case cfg.Master != "" && ep.Token != "" && cfg.Token == "":
+		_ = a.lblInfo.SetText("目标 Master：" + cfg.Master + "（自动认证）")
+	case cfg.Master != "":
+		_ = a.lblInfo.SetText("目标 Master：" + cfg.Master)
+	default:
+		_ = a.lblInfo.SetText("免密自动加入 · 正在局域网发现 Master（UDP 7978）")
+	}
+
+	if a.notify != nil {
+		_ = a.notify.SetToolTip(appTitle + " · " + strings.TrimPrefix(text, "● "))
+	}
+	if a.trayToggle != nil {
+		if running {
+			_ = a.trayToggle.SetText("停止服务")
+		} else {
+			_ = a.trayToggle.SetText("启动服务")
+		}
+	}
+}
+
+func (a *App) updateServiceDetails(cfg Config, st *proto.StateView) {
+	ep := a.getEndpoint()
+	if cfg.Mode == modeMaster {
+		worker := "已开启"
+		if cfg.NoWorker {
+			worker = "已关闭"
+		}
+		authTxt := "免密开放模式（节点自动发现并加入）"
+		if cfg.Token != "" {
+			authTxt = "口令校验（发现应答携带口令，节点可自动认证）"
+		}
+		roleTxt := "自动加入集群（Master）"
+		if st != nil && st.Cluster != nil {
+			cv := st.Cluster
+			switch cv.Role {
+			case "leader":
+				roleTxt = "自动加入集群（Master）· 当前 Leader，统一调度"
+			case "follower":
+				leader := cv.LeaderName
+				if leader == "" {
+					leader = "leader"
+				}
+				if cv.LeaderURL != "" {
+					leader += "（" + cv.LeaderURL + "）"
+				}
+				roleTxt = "自动加入集群（Master）· 当前 Follower → " + leader
+			case "candidate":
+				roleTxt = "自动加入集群（Master）· 正在选举 leader…"
+			}
+		}
+		_ = a.lblSvcRole.SetText("角色：" + roleTxt)
+		_ = a.lblSvcTarget.SetText(fmt.Sprintf("监听：%s · 本机 worker：%s · %s", cfg.Listen, worker, authTxt))
+	} else {
+		_ = a.lblSvcRole.SetText("角色：" + cfg.roleLabel())
+		switch {
+		case cfg.autoJoin() && ep.URL != "":
+			authTxt := "开放模式"
+			if ep.Token != "" {
+				authTxt = "免密自动认证"
+			}
+			_ = a.lblSvcTarget.SetText(fmt.Sprintf("Master：%s（局域网自动发现 · %s）", ep.URL, authTxt))
+		case cfg.autoJoin():
+			_ = a.lblSvcTarget.SetText("Master：自动发现中（UDP 7978，免密自动加入）")
+		case ep.Token != "" && cfg.Token == "":
+			_ = a.lblSvcTarget.SetText("目标 Master：" + cfg.Master + "（已自动获取口令完成认证）")
+		case cfg.Token == "":
+			_ = a.lblSvcTarget.SetText("目标 Master：" + cfg.Master + "（免密，未设置口令）")
+		default:
+			_ = a.lblSvcTarget.SetText("目标 Master：" + cfg.Master)
+		}
+	}
+	switch {
+	case a.proc.Running():
+		_ = a.lblSvcProc.SetText("进程：运行中 · 节点名 " + cfg.Name)
+	case a.exitMsg != "":
+		_ = a.lblSvcProc.SetText("进程：未运行（" + a.exitMsg + "）")
+	default:
+		_ = a.lblSvcProc.SetText("进程：未启动 · 节点名 " + cfg.Name)
+	}
+
+	switch {
+	case st == nil:
+		msg := "本机节点：—"
+		if a.stateErr != nil {
+			msg += "（" + a.stateErr.Error() + "）"
+		}
+		_ = a.lblOwnNode.SetText(msg)
+	case cfg.Mode == modeMaster && cfg.NoWorker:
+		_ = a.lblOwnNode.SetText("本机节点：未参与（--worker=false）")
+	default:
+		n := a.findOwnNode(cfg, st)
+		if n == nil {
+			_ = a.lblOwnNode.SetText("本机节点：尚未注册（节点名 " + cfg.Name + "）")
+		} else {
+			stateTxt := "在线"
+			if !a.isOnline(n, st) {
+				stateTxt = "离线"
+			}
+			_ = a.lblOwnNode.SetText(fmt.Sprintf("本机节点：%s · %s · %s · 槽位 %d/%d · CPU %.0f%% · 内存 %s / %s",
+				n.Name, stateTxt, n.Pool, n.Running, n.Slots, n.CPUUsage, fmtBytes(n.MemUsed), fmtBytes(n.MemTotal)))
+		}
+	}
+}
+
+func (a *App) findOwnNode(cfg Config, st *proto.StateView) *proto.Node {
+	if st == nil {
+		return nil
+	}
+	for i := range st.Nodes {
+		if st.Nodes[i].Name == cfg.Name {
+			return &st.Nodes[i]
+		}
+	}
+	return nil
+}
+
+func (a *App) isOnline(n *proto.Node, st *proto.StateView) bool {
+	now := int64(0)
+	if st != nil {
+		now = st.Now
+	}
+	if now == 0 {
+		now = proto.NowMS()
+	}
+	return now-n.LastSeen <= nodeOnlineWindowMS
+}
+
+func (a *App) updateTables(cfg Config, st *proto.StateView) {
+	if st == nil {
+		a.nodesModel.setRows(nil, nil)
+		a.jobsModel.setRows(nil, nil)
+		return
+	}
+
+	nodeRows := make([][]interface{}, 0, len(st.Nodes))
+	nodeColors := make([][]walk.Color, 0, len(st.Nodes))
+	for i := range st.Nodes {
+		n := &st.Nodes[i]
+		online := a.isOnline(n, st)
+		name := n.Name
+		if n.Name == cfg.Name {
+			name += "（本机）"
+		}
+		stateTxt, stateCol := "○ 离线", colGray
+		if online {
+			stateTxt, stateCol = "● 在线", colGreen
+		}
+		row := []interface{}{
+			name,
+			stateTxt,
+			n.Pool,
+			fmt.Sprintf("%d / %d", n.Running, n.Slots),
+			fmt.Sprintf("%.0f%%", n.CPUUsage),
+			fmt.Sprintf("%s / %s", fmtBytes(n.MemUsed), fmtBytes(n.MemTotal)),
+			n.Cores,
+			relTime(st.Now, n.LastSeen),
+		}
+		colors := make([]walk.Color, len(row))
+		colors[0] = colText
+		colors[1] = stateCol
+		nodeRows = append(nodeRows, row)
+		nodeColors = append(nodeColors, colors)
+	}
+	a.nodesModel.setRows(nodeRows, nodeColors)
+
+	jobs := make([]proto.Job, len(st.Jobs))
+	copy(jobs, st.Jobs)
+	sort.SliceStable(jobs, func(i, j int) bool { return jobs[i].CreatedAt > jobs[j].CreatedAt })
+
+	jobRows := make([][]interface{}, 0, len(jobs))
+	jobColors := make([][]walk.Color, 0, len(jobs))
+	for _, j := range jobs {
+		statusTxt, statusCol := jobStatus(j.Status)
+		row := []interface{}{
+			j.ID,
+			j.Name,
+			statusTxt,
+			fmt.Sprintf("%d / %d", j.Done, j.Total),
+			j.Running,
+			j.Pending,
+			j.Failed,
+			fmtTime(j.CreatedAt),
+		}
+		colors := make([]walk.Color, len(row))
+		colors[2] = statusCol
+		jobRows = append(jobRows, row)
+		jobColors = append(jobColors, colors)
+	}
+	a.jobsModel.setRows(jobRows, jobColors)
+}
+
+func jobStatus(s string) (string, walk.Color) {
+	switch s {
+	case "running":
+		return "运行中", colPrimary
+	case "done":
+		return "已完成", colGreen
+	case "failed":
+		return "失败", colRed
+	case "canceled":
+		return "已取消", colGray
+	default:
+		return s, colText
+	}
+}
+
+// --- log viewer --------------------------------------------------------------
+
+func (a *App) refreshLog(force bool) {
+	cfg := a.getConfig()
+	path := serviceLogPath(cfg.Mode)
+	sig := path + "|missing"
+	if fi, err := os.Stat(path); err == nil {
+		sig = fmt.Sprintf("%s|%d|%d", path, fi.Size(), fi.ModTime().UnixNano())
+	}
+	if !force && sig == a.logSig {
+		return
+	}
+	a.logSig = sig
+	_ = a.lblLogPath.SetText("日志文件：" + path)
+
+	text := tailFile(path, 240, 96*1024)
+	if strings.TrimSpace(text) == "" {
+		if _, err := os.Stat(path); err != nil {
+			text = "（暂无日志：服务尚未启动）"
+		} else {
+			text = "（日志为空）"
+		}
+	}
+	// 原生 EDIT 控件只认 CRLF，纯 LF 会把多行挤成一行。
+	text = strings.ReplaceAll(text, "\n", "\r\n")
+	_ = a.logView.SetText(text)
+}
+
+func tailFile(path string, maxLines int, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	size := fi.Size()
+	start := int64(0)
+	if size > maxBytes {
+		start = size - maxBytes
+	}
+	buf := make([]byte, size-start)
+	if _, err := f.ReadAt(buf, start); err != nil && int64(len(buf)) == 0 {
+		return ""
+	}
+	if start > 0 {
+		if i := bytes.IndexByte(buf, '\n'); i >= 0 {
+			buf = buf[i+1:]
+		}
+	}
+	s := strings.ToValidUTF8(string(buf), "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// --- formatting helpers ------------------------------------------------------
+
+func fmtBytes(b uint64) string {
+	const (
+		kb = 1 << 10
+		mb = 1 << 20
+		gb = 1 << 30
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.1f GB", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.0f MB", float64(b)/float64(mb))
+	case b >= kb:
+		return fmt.Sprintf("%.0f KB", float64(b)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func fmtTime(ms int64) string {
+	if ms <= 0 {
+		return "—"
+	}
+	return time.UnixMilli(ms).Format("01-02 15:04:05")
+}
+
+func relTime(now, ts int64) string {
+	if ts <= 0 {
+		return "—"
+	}
+	if now <= 0 {
+		now = proto.NowMS()
+	}
+	d := now - ts
+	switch {
+	case d < 5000:
+		return "刚刚"
+	case d < 60_000:
+		return fmt.Sprintf("%d 秒前", d/1000)
+	default:
+		return time.UnixMilli(ts).Format("15:04:05")
+	}
+}

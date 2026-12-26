@@ -36,16 +36,17 @@ var ErrNotFound = errors.New("not found")
 
 // Store holds all cluster state in memory. Bundles and artifacts live on disk.
 type Store struct {
-	mu        sync.Mutex
-	nodes     map[string]*proto.Node
-	slotLimit map[string]int // nodeID -> max concurrent tasks (dashboard-enabled slots)
-	jobs      map[string]*proto.Job
-	tasks     map[string]*proto.Task
-	bundles   map[string]int64
-	jobOrder  []string
-	seq       int64
-	notify    chan struct{}
-	dataDir   string
+	mu         sync.Mutex
+	nodes      map[string]*proto.Node
+	slotLimit  map[string]int             // nodeID -> max concurrent tasks (dashboard-enabled slots)
+	envPending map[string]map[string]bool // nodeID -> toolchain ids awaiting the agent
+	jobs       map[string]*proto.Job
+	tasks      map[string]*proto.Task
+	bundles    map[string]int64
+	jobOrder   []string
+	seq        int64
+	notify     chan struct{}
+	dataDir    string
 }
 
 // NewStore creates a store and its on-disk directories.
@@ -56,13 +57,14 @@ func NewStore(dataDir string) (*Store, error) {
 		}
 	}
 	return &Store{
-		nodes:     map[string]*proto.Node{},
-		slotLimit: map[string]int{},
-		jobs:      map[string]*proto.Job{},
-		tasks:     map[string]*proto.Task{},
-		bundles:   map[string]int64{},
-		notify:    make(chan struct{}),
-		dataDir:   dataDir,
+		nodes:      map[string]*proto.Node{},
+		slotLimit:  map[string]int{},
+		envPending: map[string]map[string]bool{},
+		jobs:       map[string]*proto.Job{},
+		tasks:      map[string]*proto.Task{},
+		bundles:    map[string]int64{},
+		notify:     make(chan struct{}),
+		dataDir:    dataDir,
 	}, nil
 }
 
@@ -180,6 +182,10 @@ func (s *Store) RegisterNode(n proto.Node) proto.Node {
 		if n.FirstSeen == 0 {
 			n.FirstSeen = now
 		}
+		// Older agents do not report toolchains; keep what we already know.
+		if len(n.Toolchains) == 0 && len(old.Toolchains) > 0 {
+			n.Toolchains = old.Toolchains
+		}
 	} else {
 		n.FirstSeen = now
 	}
@@ -190,13 +196,15 @@ func (s *Store) RegisterNode(n proto.Node) proto.Node {
 	return stored
 }
 
-// Heartbeat updates live metrics for a node.
-func (s *Store) Heartbeat(hb proto.Heartbeat) bool {
+// Heartbeat updates live metrics for a node. It also returns the toolchains
+// this node has been asked to install (still pending), and clears pending
+// entries once the agent reports the install started or finished.
+func (s *Store) Heartbeat(hb proto.Heartbeat) (installs []string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, ok := s.nodes[hb.ID]
 	if !ok {
-		return false
+		return nil, false
 	}
 	n.Running = hb.Running
 	if hb.Slots > 0 {
@@ -209,7 +217,46 @@ func (s *Store) Heartbeat(hb proto.Heartbeat) bool {
 	}
 	n.MemUsed = hb.MemUsed
 	n.LastSeen = proto.NowMS()
-	return true
+	if len(hb.Toolchains) > 0 {
+		n.Toolchains = append([]proto.Toolchain(nil), hb.Toolchains...)
+	}
+	pending := s.envPending[hb.ID]
+	if len(pending) > 0 {
+		for _, tc := range hb.Toolchains {
+			// Clear only when the agent actually started (or, for a managed
+			// tool, finished) the install. A pre-existing system compiler
+			// reports Installed=true forever and must not swallow the request.
+			if tc.Installing || (tc.Installed && tc.Managed) {
+				delete(pending, tc.ID)
+			}
+		}
+		if len(pending) == 0 {
+			delete(s.envPending, hb.ID)
+		} else {
+			for id := range pending {
+				installs = append(installs, id)
+			}
+			sort.Strings(installs)
+		}
+	}
+	return installs, true
+}
+
+// QueueEnvInstall asks a node to install and configure a toolchain. The
+// request is delivered to the agent in its next heartbeat response and stays
+// pending until the node reports progress.
+func (s *Store) QueueEnvInstall(nodeID, tcID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.nodes[nodeID]; !ok {
+		return ErrNotFound
+	}
+	if s.envPending[nodeID] == nil {
+		s.envPending[nodeID] = map[string]bool{}
+	}
+	s.envPending[nodeID][tcID] = true
+	s.broadcastLocked()
+	return nil
 }
 
 // GetNode returns a copy of a registered node.
@@ -595,6 +642,18 @@ func (s *Store) State() proto.StateView {
 	for _, n := range s.nodes {
 		cp := *n
 		cp.Slots = s.effectiveSlotsLocked(n)
+		if len(n.Toolchains) > 0 {
+			cp.Toolchains = append([]proto.Toolchain(nil), n.Toolchains...)
+		}
+		if pending := s.envPending[n.ID]; len(pending) > 0 {
+			cp.EnvPending = make([]string, 0, len(pending))
+			for id := range pending {
+				cp.EnvPending = append(cp.EnvPending, id)
+			}
+			sort.Strings(cp.EnvPending)
+		} else {
+			cp.EnvPending = nil
+		}
 		nodes = append(nodes, cp)
 	}
 	sort.Slice(nodes, func(i, j int) bool {

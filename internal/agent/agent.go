@@ -46,6 +46,7 @@ type agent struct {
 	cli       *client
 	bundleDir string
 	bundles   *bundleManager
+	tc        *tcManager
 	running   atomic.Int64
 	cpuPct    atomic.Uint64
 }
@@ -112,13 +113,17 @@ func Run(ctx context.Context, cfg Config) error {
 		cli:       newClient(cfg.Master, cfg.Token),
 		bundleDir: bundleDir,
 		bundles:   newBundleManager(bundleDir, newClient(cfg.Master, cfg.Token)),
+		tc:        newTCManager(cfg.WorkDir, cfg.Logf),
 	}
+	a.tc.refresh()
 
 	if err := a.registerLoop(ctx); err != nil {
 		return nil // ctx canceled while waiting for master
 	}
 	a.logf("工作节点 %s 就绪（%s/%s，%d 核，%d 并发槽）", a.cfg.Name, runtime.GOOS, runtime.GOARCH, cores, slots)
 	go a.metricsLoop(ctx)
+	go a.tc.worker(ctx)
+	go a.tc.refreshLoop(ctx)
 	for i := 0; i < slots; i++ {
 		go a.worker(ctx)
 	}
@@ -198,18 +203,19 @@ func (a *agent) registerLoop(ctx context.Context) error {
 	for {
 		total, used := collectMem()
 		node := proto.Node{
-			ID:       a.nodeID,
-			Name:     a.cfg.Name,
-			OS:       runtime.GOOS,
-			Arch:     runtime.GOARCH,
-			Pool:     runtime.GOOS + "-" + runtime.GOARCH,
-			Hostname: a.host,
-			Cores:    a.cores,
-			Slots:    a.slots,
-			MemTotal: total,
-			MemUsed:  used,
-			WorkDir:  a.cfg.WorkDir,
-			Version:  proto.Version,
+			ID:         a.nodeID,
+			Name:       a.cfg.Name,
+			OS:         runtime.GOOS,
+			Arch:       runtime.GOARCH,
+			Pool:       runtime.GOOS + "-" + runtime.GOARCH,
+			Hostname:   a.host,
+			Cores:      a.cores,
+			Slots:      a.slots,
+			MemTotal:   total,
+			MemUsed:    used,
+			WorkDir:    a.cfg.WorkDir,
+			Version:    proto.Version,
+			Toolchains: a.tc.snapshot(),
 		}
 		var out proto.Node
 		_, err := a.cli.doJSON(ctx, "POST", "/api/agent/register", node, &out, 10*time.Second)
@@ -255,15 +261,22 @@ func (a *agent) metricsLoop(ctx context.Context) {
 		case <-t.C:
 			total, used := collectMem()
 			hb := proto.Heartbeat{
-				ID:       a.nodeID,
-				Running:  int(a.running.Load()),
-				Slots:    a.slots,
-				CPUUsage: math.Float64frombits(a.cpuPct.Load()),
-				Load1:    collectLoad(),
-				MemTotal: total,
-				MemUsed:  used,
+				ID:         a.nodeID,
+				Running:    int(a.running.Load()),
+				Slots:      a.slots,
+				CPUUsage:   math.Float64frombits(a.cpuPct.Load()),
+				Load1:      collectLoad(),
+				MemTotal:   total,
+				MemUsed:    used,
+				Toolchains: a.tc.snapshot(),
 			}
-			_, err := a.cli.doJSON(ctx, "POST", "/api/agent/heartbeat", hb, nil, 8*time.Second)
+			var hresp proto.HeartbeatResp
+			_, err := a.cli.doJSON(ctx, "POST", "/api/agent/heartbeat", hb, &hresp, 8*time.Second)
+			if err == nil {
+				for _, id := range hresp.Installs {
+					a.tc.enqueue(id)
+				}
+			}
 			if err != nil {
 				var se *statusError
 				if errors.As(err, &se) && se.Code == 404 {
@@ -383,7 +396,7 @@ func (a *agent) executeTask(ctx context.Context, task *proto.Task) {
 	shell, shellArgs := shellCommand(task.Cmd)
 	cmd := exec.CommandContext(tctx, shell, shellArgs...)
 	cmd.Dir = cwd
-	cmd.Env = buildEnv(cwd, root, task, a.cfg.Name, a.slots)
+	cmd.Env = buildEnv(cwd, root, a.tc.binDir, task, a.cfg.Name, a.slots)
 	setProcAttr(cmd)
 	cmd.Cancel = func() error { return killTree(cmd) }
 	cmd.WaitDelay = 3 * time.Second
@@ -504,8 +517,14 @@ func shellCommand(line string) (string, []string) {
 	return "/bin/sh", []string{"-c", line}
 }
 
-func buildEnv(cwd, bundleRoot string, task *proto.Task, nodeName string, slots int) []string {
+func buildEnv(cwd, bundleRoot, toolsBin string, task *proto.Task, nodeName string, slots int) []string {
 	env := os.Environ()
+	if toolsBin != "" {
+		env = prependPath(env, toolsBin)
+	}
+	if extra := toolExtraDirs(); len(extra) > 0 {
+		env = appendPath(env, extra...)
+	}
 	extra := map[string]string{
 		"CSHARE_TASK_ID":    task.ID,
 		"CSHARE_JOB_ID":     task.JobID,
@@ -524,6 +543,52 @@ func buildEnv(cwd, bundleRoot string, task *proto.Task, nodeName string, slots i
 		env = append(env, k+"="+v)
 	}
 	return env
+}
+
+// prependPath puts dir at the front of PATH so cshare-managed tools (e.g. a
+// bootstrapped zig/cc shim) take effect for every task while keeping the
+// machine's existing PATH intact.
+func prependPath(env []string, dir string) []string {
+	out := make([]string, 0, len(env)+1)
+	old := ""
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "PATH") {
+			if old == "" {
+				old = v
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	np := dir
+	if old != "" {
+		np = dir + string(os.PathListSeparator) + old
+	}
+	return append(out, "PATH="+np)
+}
+
+// appendPath appends dirs to the end of PATH (only if present) so tools in
+// Homebrew / ~/.cargo/bin etc. remain reachable from tasks.
+func appendPath(env []string, dirs ...string) []string {
+	if len(dirs) == 0 {
+		return env
+	}
+	sep := string(os.PathListSeparator)
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "PATH") {
+			if v != "" {
+				out = append(out, "PATH="+v+sep+strings.Join(dirs, sep))
+			} else {
+				out = append(out, "PATH="+strings.Join(dirs, sep))
+			}
+		} else {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func collectMem() (total, used uint64) {

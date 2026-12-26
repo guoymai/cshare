@@ -28,36 +28,59 @@ func IsTerminal(status string) bool {
 	return false
 }
 
+// Toolchain reports the state of one development toolchain on a node.
+type Toolchain struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Installed   bool   `json:"installed"`
+	Version     string `json:"version,omitempty"`
+	Path        string `json:"path,omitempty"`
+	Managed     bool   `json:"managed,omitempty"`     // installed by cshare under <workdir>/tools
+	Installable bool   `json:"installable,omitempty"` // cshare can download & configure it
+	Installing  bool   `json:"installing,omitempty"`
+	Progress    int    `json:"progress,omitempty"` // 0..100 while installing
+	Error       string `json:"error,omitempty"`
+}
+
 // Node describes one agent machine.
 type Node struct {
-	ID        string  `json:"id"`
-	Name      string  `json:"name"`
-	OS        string  `json:"os"`   // runtime.GOOS: darwin / windows / linux
-	Arch      string  `json:"arch"` // runtime.GOARCH: amd64 / arm64
-	Pool      string  `json:"pool"` // default "<os>-<arch>"
-	Hostname  string  `json:"hostname"`
-	Cores     int     `json:"cores"`
-	Slots     int     `json:"slots"`
-	Running   int     `json:"running"`
-	CPUUsage  float64 `json:"cpu_usage"` // 0..100, whole machine
-	Load1     float64 `json:"load1"`     // load average (unix only)
-	MemTotal  uint64  `json:"mem_total"`
-	MemUsed   uint64  `json:"mem_used"`
-	WorkDir   string  `json:"workdir"`
-	Version   string  `json:"version"`
-	FirstSeen int64   `json:"first_seen"`
-	LastSeen  int64   `json:"last_seen"`
+	ID         string      `json:"id"`
+	Name       string      `json:"name"`
+	OS         string      `json:"os"`   // runtime.GOOS: darwin / windows / linux
+	Arch       string      `json:"arch"` // runtime.GOARCH: amd64 / arm64
+	Pool       string      `json:"pool"` // default "<os>-<arch>"
+	Hostname   string      `json:"hostname"`
+	Cores      int         `json:"cores"`
+	Slots      int         `json:"slots"`
+	Running    int         `json:"running"`
+	CPUUsage   float64     `json:"cpu_usage"` // 0..100, whole machine
+	Load1      float64     `json:"load1"`     // load average (unix only)
+	MemTotal   uint64      `json:"mem_total"`
+	MemUsed    uint64      `json:"mem_used"`
+	WorkDir    string      `json:"workdir"`
+	Version    string      `json:"version"`
+	FirstSeen  int64       `json:"first_seen"`
+	LastSeen   int64       `json:"last_seen"`
+	Toolchains []Toolchain `json:"toolchains,omitempty"`
+	EnvPending []string    `json:"env_pending,omitempty"` // install requests waiting for the node
 }
 
 // Heartbeat is posted by agents every few seconds.
 type Heartbeat struct {
-	ID       string  `json:"id"`
-	Running  int     `json:"running"`
-	Slots    int     `json:"slots"`
-	CPUUsage float64 `json:"cpu_usage"`
-	Load1    float64 `json:"load1"`
-	MemTotal uint64  `json:"mem_total"`
-	MemUsed  uint64  `json:"mem_used"`
+	ID         string      `json:"id"`
+	Running    int         `json:"running"`
+	Slots      int         `json:"slots"`
+	CPUUsage   float64     `json:"cpu_usage"`
+	Load1      float64     `json:"load1"`
+	MemTotal   uint64      `json:"mem_total"`
+	MemUsed    uint64      `json:"mem_used"`
+	Toolchains []Toolchain `json:"toolchains,omitempty"`
+}
+
+// HeartbeatResp is returned by POST /api/agent/heartbeat.
+type HeartbeatResp struct {
+	OK       bool     `json:"ok"`
+	Installs []string `json:"installs,omitempty"` // toolchain ids the node should install
 }
 
 // TaskSpec is the user-facing task definition sent to the master.

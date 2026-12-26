@@ -154,6 +154,14 @@ cshare run -- 'uname -a'      # 任意有空槽的节点执行，回显 stdout
 - 仅本机访问（回环或本机网卡地址）可修改，远程打开看板只读；接口：`POST /api/local/resources`，body `{"units":[true,false,...]}`，返回更新后的 `local` 视图。
 - follower 上同样生效：修改后立即通过 `POST /api/nodes/{id}/slots` 把本机启用槽位数同步给 leader；leader 切换时后台每秒重试同步，重启/重选后勾选配置从本机 `local_resources.json` 恢复。
 
+### 0.6) 环境管理：在控制台为节点探测 / 一键配置构建工具链
+
+- 看板「环境管理」面板列出每个节点已探测到的工具链：C/C++ 编译器、Go、Node.js、Python、Rust、Git（名称、版本、路径，悬停查看）。
+- 节点缺少 C 编译器（典型：Windows 机器没有装 Visual Studio / gcc / clang）时，面板上会显示「⬇ 安装 C/C++ 编译器」按钮。点击后 master 通过心跳把安装请求下发到该节点，节点在后台下载 **zig**（自带 clang 与 C 标准库，无需装 Visual Studio）到 `<workdir>/tools/zig`，并在 `<workdir>/tools/bin` 生成 `zig` / `cc` / `gcc` / `clang` 包装命令；**之后该节点上的所有任务自动把 `tools/bin` 加入 PATH**，`cc ...` 直接可用。
+- 下载源默认走国内可访问的 npmmirror（`@ryoppippi/zig-*` npm 包，约 75 MB），失败时回退到 ziglang.org 官方包；安装进度（下载百分比）实时显示在看板上，失败会显示原因并可点「重试安装」。
+- 仅当机器上没有系统 C 编译器时才生成 `cc`/`gcc`/`clang` 别名，不会覆盖已有的 MSVC / Xcode / gcc 工具链；`zig` 命令始终可用。
+- 接口：`POST /api/nodes/{id}/env/install`，body `{"toolchain":"c"}`（仅支持可自动安装的工具链，当前为 `c`）。安装请求会一直排队直到该节点上线并接收；状态随 `GET /api/state` 的 `nodes[].toolchains` 与 `nodes[].env_pending` 返回。
+
 ### 1) 通用任务：`cshare run`
 
 ```bash
@@ -243,7 +251,7 @@ cshare cancel <job-id>        # 取消该批次里还在排队的子任务（运
 
 ![看板预览](docs/dashboard.png)
 
-`http://<master-ip>:7979/` —— 概览卡（在线节点/核数槽位/运行/排队/完成/失败）、节点卡片（槽位方块、CPU%、内存、负载、心跳）、任务批次进度条、最近任务表；点任意任务行右侧滑出详情：完整命令、状态、退出码、stdout/stderr、产物下载。
+`http://<master-ip>:7979/` —— 概览卡（在线节点/核数槽位/运行/排队/完成/失败）、节点卡片（槽位方块、CPU%、内存、负载、心跳）、环境管理（各节点工具链探测与一键安装）、任务批次进度条、最近任务表；点任意任务行右侧滑出详情：完整命令、状态、退出码、stdout/stderr、产物下载。
 看板数据接口带 `?token=`（启动 master 时打印的地址已带）。若未带 token 会提示输入，浏览器会记住。
 
 ### 7) 任务状态与退出码

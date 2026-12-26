@@ -18,6 +18,7 @@ import (
 	"cshare/internal/agent"
 	"cshare/internal/discovery"
 	"cshare/internal/proto"
+	"cshare/internal/toolchain"
 )
 
 //go:embed web/dashboard.html
@@ -97,6 +98,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/state", s.auth(s.handleStateRole))
 	m.HandleFunc("POST /api/local/resources", s.auth(s.handleLocalResources))
 	m.HandleFunc("POST /api/nodes/{id}/slots", s.auth(s.cluster(s.handleNodeSlots)))
+	m.HandleFunc("POST /api/nodes/{id}/env/install", s.auth(s.cluster(s.handleEnvInstall)))
 
 	// Everything below runs on the elected leader; followers reverse-proxy.
 	m.HandleFunc("POST /api/agent/register", s.auth(s.cluster(s.handleRegister)))
@@ -376,11 +378,46 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.store.Heartbeat(hb) {
+	installs, ok := s.store.Heartbeat(hb)
+	if !ok {
 		writeErr(w, http.StatusNotFound, "unknown node; please re-register")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, proto.HeartbeatResp{OK: true, Installs: installs})
+}
+
+// handleEnvInstall queues a toolchain installation for a node. The agent
+// receives the request in its next heartbeat, downloads and configures the
+// tool under its workdir/tools directory, and reports progress back.
+func (s *Server) handleEnvInstall(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	var req struct {
+		Toolchain string `json:"toolchain"`
+	}
+	if err := readJSON(r, 4<<10, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Toolchain = strings.TrimSpace(req.Toolchain)
+	n, ok := s.store.GetNode(nodeID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "节点不存在")
+		return
+	}
+	if !toolchain.AutoInstallSupported(req.Toolchain, n.OS, n.Arch) {
+		writeErr(w, http.StatusBadRequest, "该节点暂不支持自动安装此工具链")
+		return
+	}
+	if err := s.store.QueueEnvInstall(nodeID, req.Toolchain); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "节点不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.logf("节点 %s（%s）环境配置已排队: %s", n.Name, n.Pool, req.Toolchain)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": nodeID, "toolchain": req.Toolchain})
 }
 
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {

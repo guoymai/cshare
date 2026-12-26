@@ -159,6 +159,35 @@
   }
   .empty .mono{color:var(--muted)}
 
+  /* ---------- environment ---------- */
+  .env-grid{display:grid; grid-template-columns:repeat(auto-fill, minmax(330px, 1fr)); gap:12px}
+  .env-card{
+    background:linear-gradient(180deg, var(--panel2), var(--panel));
+    border:1px solid var(--line); border-radius:12px; padding:13px 15px 12px;
+  }
+  .env-card.off{opacity:.55}
+  .env-head{display:flex; align-items:center; gap:8px; margin-bottom:10px; min-width:0}
+  .env-head .dot{width:8px; height:8px; border-radius:50%; background:var(--green); box-shadow:0 0 8px rgba(52,211,153,.6); flex:none}
+  .env-card.off .env-head .dot{background:var(--dim); box-shadow:none}
+  .env-head .ename{font-size:13.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .env-head .epool{font-family:var(--mono); font-size:11px; color:var(--dim); margin-left:auto; flex:none}
+  .env-tcs{display:flex; flex-wrap:wrap; gap:6px}
+  .tc{
+    display:inline-flex; align-items:center; gap:5px; font-size:11.5px; padding:4px 9px; border-radius:8px;
+    border:1px solid var(--line); background:rgba(148,163,184,.05); color:var(--dim); font-family:var(--sans);
+    line-height:1.35; max-width:100%;
+  }
+  .tc.ok{color:#bfe9d6; border-color:rgba(52,211,153,.32); background:rgba(52,211,153,.08)}
+  .tc .tver{font-family:var(--mono); font-size:10.5px; color:var(--muted); max-width:130px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .tc.miss{color:var(--amber); border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.07)}
+  .tc.err{color:#fca5a5; border-color:rgba(248,113,113,.45); background:rgba(248,113,113,.08)}
+  .tc.no{color:var(--dim)}
+  button.tc{cursor:pointer; font-family:var(--sans); transition:border-color .15s, color .15s}
+  button.tc:hover:not(:disabled){color:var(--text); border-color:rgba(251,191,36,.65)}
+  button.tc:disabled{opacity:.7; cursor:progress}
+  .tc .spin{width:9px; height:9px; border-radius:50%; border:1.5px solid rgba(251,191,36,.35); border-top-color:var(--amber); animation:spin .8s linear infinite; flex:none}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
   /* ---------- jobs ---------- */
   .jobs{display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:12px; margin-bottom:16px}
   .job{
@@ -288,6 +317,14 @@
       <span class="hint" id="nodesHint"></span>
     </div>
     <div id="nodes" class="nodes"></div>
+  </section>
+
+  <section class="panel" id="envPanel">
+    <div class="panel-head">
+      <h2>环境管理</h2>
+      <span class="hint" id="envHint">检测各节点的构建工具链，缺失时一键下载配置</span>
+    </div>
+    <div id="envCards" class="env-grid"></div>
   </section>
 
   <section class="panel">
@@ -449,6 +486,7 @@
     renderLocal(state.local);
     renderRole(state.cluster);
     renderNodes(state.nodes || [], now);
+    renderEnv(state.nodes || [], now);
     renderJobs(state.jobs || [], now);
     renderTasks(state.tasks || [], now);
 
@@ -512,6 +550,90 @@
       );
     }).join('');
   }
+
+  // ---------- environment management ----------
+  function shortVer(v) {
+    v = String(v || '').trim();
+    if (v.length <= 26) return v;
+    return v.slice(0, 26) + '…';
+  }
+
+  function envChip(n, t) {
+    const pending = Array.isArray(n.env_pending) && n.env_pending.indexOf(t.id) >= 0;
+    if (t.installed) {
+      return '<span class="tc ok" title="' + esc(t.path || '') + '">✓ ' + esc(t.name) +
+        (t.version ? ' <span class="tver">' + esc(shortVer(t.version)) + '</span>' : '') + '</span>';
+    }
+    if (t.installing) {
+      const p = t.progress ? ' ' + t.progress + '%' : '';
+      return '<span class="tc miss" title="正在下载并配置 ' + esc(t.name) + '"><span class="spin"></span>安装 ' + esc(t.name) + p + '</span>';
+    }
+    if (pending) {
+      return '<span class="tc miss" title="已提交安装请求，等待节点在下一次心跳接收"><span class="spin"></span>等待节点接收…</span>';
+    }
+    if (t.installable) {
+      const cls = t.error ? 'tc err install' : 'tc miss install';
+      const label = t.error ? '↻ 重试安装 ' + esc(t.name) : '⬇ 安装 ' + esc(t.name);
+      const title = t.error ? ('上次安装失败：' + t.error) : '下载并自动配置到节点工具目录，之后的构建任务直接可用';
+      return '<button class="' + cls + '" data-node="' + esc(n.id) + '" data-tool="' + esc(t.id) + '" title="' + esc(title) + '">' + label + '</button>';
+    }
+    return '<span class="tc no" title="该节点未安装 ' + esc(t.name) + '">✕ ' + esc(t.name) + '</span>';
+  }
+
+  function renderEnv(nodes, now) {
+    const el = document.getElementById('envCards');
+    const hint = document.getElementById('envHint');
+    if (!nodes.length) {
+      el.innerHTML = '<div class="empty" style="grid-column:1/-1">还没有节点加入。</div>';
+      hint.textContent = '检测各节点的构建工具链，缺失时一键下载配置';
+      return;
+    }
+    const withTC = nodes.filter(function (n) { return Array.isArray(n.toolchains) && n.toolchains.length; });
+    if (!withTC.length) {
+      el.innerHTML = '<div class="empty" style="grid-column:1/-1">节点暂未上报工具链信息 —— 升级节点上的 cshare agent 后，这里会列出编译器/运行时等环境并支持一键安装。</div>';
+      hint.textContent = '等待节点上报环境（需新版 agent）';
+      return;
+    }
+    let missing = 0, managed = 0;
+    el.innerHTML = nodes.map(function (n) {
+      const online = now - (n.last_seen || 0) <= 30000;
+      const hasTC = Array.isArray(n.toolchains) && n.toolchains.length;
+      if (hasTC) {
+        n.toolchains.forEach(function (t) { if (!t.installed) missing++; if (t.managed) managed++; });
+      }
+      return '<article class="env-card' + (online ? '' : ' off') + '">' +
+        '<div class="env-head"><span class="dot"></span><span class="ename">' + esc(n.name) + '</span>' +
+        '<span class="epool">' + esc(n.pool) + (online ? '' : ' · 离线') + '</span></div>' +
+        '<div class="env-tcs">' + (hasTC
+          ? n.toolchains.map(function (t) { return envChip(n, t); }).join('')
+          : '<span class="tc no">未上报工具链 · 需升级该节点 cshare</span>') + '</div>' +
+        '</article>';
+    }).join('');
+    hint.textContent = withTC.length + ' 个节点上报 · ' + missing + ' 项缺失' + (managed ? ' · ' + managed + ' 项由 cshare 配置' : '') + ' · 点击「安装」自动下载配置';
+  }
+
+  document.getElementById('envCards').addEventListener('click', async function (ev) {
+    const btn = ev.target.closest('button.tc.install');
+    if (!btn || btn.disabled) return;
+    const nodeId = btn.dataset.node, tool = btn.dataset.tool;
+    btn.disabled = true;
+    const orig = btn.innerHTML;
+    btn.innerHTML = '<span class="spin"></span>提交中…';
+    try {
+      const r = await fetch(api('/api/nodes/' + encodeURIComponent(nodeId) + '/env/install'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ toolchain: tool })
+      });
+      if (!r.ok) throw new Error((await r.text()).trim());
+      showBanner('');
+      refresh();
+    } catch (e) {
+      btn.disabled = false;
+      btn.innerHTML = orig;
+      showBanner('环境安装请求失败：' + e.message);
+    }
+  });
 
   // ---------- local compute resources ----------
   const localPanel = document.getElementById('localPanel');

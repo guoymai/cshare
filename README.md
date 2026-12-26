@@ -379,6 +379,7 @@ schtasks /Create /F /TN "cshare-agent" /SC ONSTART /RU SYSTEM ^
 - 单任务 stdout / stderr 各截断 1MB（超出有提示）；单个任务产物 zip ≤ 512MB（单文件 ≤ 256MB，单任务产物合计 ≤ 512MB）；代码包压缩后 ≤ 512MB
 - `--artifact` 只支持 `* ? []` 通配（不支持 `{a,b}`）；只能相对工作目录，不能写绝对路径
 - Windows 上命令用 `cmd /C` 语法；`{item}` 占位符不要手动加引号（工具按当前提交机 OS 自动转义；从 mac 给 Windows 池提交含空格/特殊字符的 items 时，请改在 Windows 上用 exe 提交）
+- 代码包（`--sync`）里的相对符号链接会被保留；Windows 节点无 symlink 权限时自动改为拷贝链接指向的真实文件/目录（越界/悬空链接丢弃），所以含 `.claude/skills -> ../.agents/skills` 这类软链的仓库也能在 Windows 跑。若 `pnpm install` 在该 Windows 节点报 `Failed to create symlink ... 句柄无效`，在安装目录的 `pnpm-workspace.yaml` 加 `nodeLinker: hoisted`（不用 symlink 的扁平布局）再装
 - 取消（`cancel`）只取消排队中的子任务；已开始运行的任务没有强制 kill（会正常跑完，超时由 `--timeout` 兜底）
 - 自动重试（`--retry`）要求任务可重复执行（重新排队会清空上次输出/产物并重跑整个命令；注意重试等待期间原任务已失败，前一次尝试可能已产生部分副作用）；节点失联判定 60s：默认运行中任务重排一次，第二次失联标 `lost`；带 `--retry N` 时总尝试次数为 `1 + N`
 - master 状态全在内存，重启或 leader 故障重选后任务/节点历史清空（bundle 与产物缓存文件保留）；节点会每 3s 自动重连重新注册
@@ -394,6 +395,7 @@ schtasks /Create /F /TN "cshare-agent" /SC ONSTART /RU SYSTEM ^
 | 任务一直排队 / 提示「没有在线节点匹配池」 | `cshare nodes` 看在线节点的池名；`--pool arm64` 只匹配 arm64 架构，`--pool darwin-arm64` 只匹配精确池 |
 | 任务失败 `working directory not found` | `--dir` 写错，或忘了 `--sync`（没有代码包时只有空目录） |
 | Windows 任务换行/中文乱码 | cmd 默认 GBK；需要 UTF-8 输出时命令里先 `chcp 65001>nul & ...` |
+| Windows 任务报 `prepare workspace: symlink ... The handle is invalid` | v0.8.8+ 已自动解引用为副本（升级节点即可）；旧版本可先 `--exclude` 含软链的目录 |
 | 任务失败要复现 | `cshare run` 失败时会打印 stderr 末尾；或看板点该任务看完整 stdout/stderr，或 `curl -H 'X-CShare-Token: ...' http://<master>:7979/api/task/<task-id>` |
 | 磁盘占用变大 | `~/.cshare/master/bundles`（按内容缓存）可整体删除；`~/.cshare/agent/bundles` 每节点保留最近 8 个；`runs/` 任务结束即删 |
 

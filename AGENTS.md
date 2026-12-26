@@ -173,6 +173,8 @@ GOOS=windows GOARCH=amd64 go build -trimpath -o dist/cshare-panel.exe ./winapp
 - 用任务在目标节点做诊断时，注意 Windows 上任务进程由面板 JobObject 管理，重启 `cshare-cli` 类操作要用分离进程（如 `Invoke-CimMethod Win32_Process Create`，或依赖正式升级链路），不要在任务里直接 `Stop-Process` 自己所在的 CLI。
 - `cshare upgrade` 发布只需 leader 缓存二进制，节点经 leader 局域网拉取，无需节点访问外网。
 - 新节点第一次接入还不认识升级协议的老版本时，需要先手工替换一次旧二进制，之后才可全自动自升级。
+- **Windows 节点限制**：该环境 `CreateSymbolicLink` 会报 `The handle is invalid`（os error 6）——同步包解压/拷贝已用解引用兜底（v0.8.8+）；pnpm 12 在该节点装依赖必须 `nodeLinker: hoisted`（写进 `pnpm-workspace.yaml`，`.npmrc` 不生效），且链接 2200+ 包/4.7GB 很慢（常 20–40 分钟，受 Defender 影响），任务 `--timeout` 给足 5400s、`--wait=false`，中途 kill 重来会重新 link。npmmirror 缺个别包（`gt@12.0.0.tgz` CDN 404）时换 `registry.npmjs.org`（该节点实测 ~1MB/s vs npmmirror ~6MB/s，但 store 缓存后重跑 `downloaded 0`）。
+- **大仓跨机构建（T4 经验）**：`runs/<taskID>` 结束即删，`node_modules` 又超 512MB 同步上限——把安装好的工作区放持久目录（如 `~/.cshare/agent/t4-ws`），由任务里的跨平台 Node runner `chdir` 过去 `pnpm --filter ./apps/x run build`，构建完只把 `dist` 拷回任务 cwd 供 `--artifact` 回收。T4 实际只有 `apps/web`（vp build）与 `apps/docs`（blume build）两个包有 `build` 脚本；`--items` 两项即可跨两台机器并行（web 约 25s，docs 约 115s，大部分时间在 fonts.google.com 超时等待）。
 
 ---
 

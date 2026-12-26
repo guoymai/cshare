@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"os"
 	"sync"
 	"time"
 
 	"cshare/internal/discovery"
+	"cshare/internal/hostname"
 	"cshare/internal/proto"
 )
 
@@ -74,7 +74,7 @@ func newElection(selfURL, token string, advertiseToken bool, logf func(string, .
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	host, _ := os.Hostname()
+	host := hostname.Friendly()
 	if host == "" {
 		host = "master"
 	}

@@ -259,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let p = Process()
         p.executableURL = bin
-        p.arguments = ["master"]
+        p.arguments = ["master", "--name", Self.friendlyNodeName()]
         if logFileHandle == nil {
             FileManager.default.createFile(atPath: logPath.path, contents: nil)
             logFileHandle = try? FileHandle(forWritingTo: logPath)
@@ -574,6 +574,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: utils
+
+    /// Human-readable node name. macOS can report a generated hex string as the
+    /// kernel hostname (e.g. "087190f67d18"); prefer LocalHostName /
+    /// ComputerName from scutil in that case.
+    static func friendlyNodeName() -> String {
+        var candidates: [String] = []
+        for key in ["LocalHostName", "ComputerName"] {
+            if let v = scutilValue(key), !v.isEmpty { candidates.append(v) }
+        }
+        candidates.append(ProcessInfo.processInfo.hostName)
+        for raw in candidates {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.lowercased().hasSuffix(".local") { s = String(s.dropLast(6)) }
+            if !s.isEmpty && !looksRandomHostname(s) { return s }
+        }
+        return "mac"
+    }
+
+    static func looksRandomHostname(_ h: String) -> Bool {
+        var s = h.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasSuffix(".local") { s = String(s.dropLast(6)) }
+        guard s.count >= 8 else { return false }
+        let hex = Set("0123456789abcdef")
+        return s.allSatisfy { hex.contains($0) }
+    }
+
+    static func scutilValue(_ key: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/scutil")
+        p.arguments = ["--get", key]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if s.isEmpty || s.hasPrefix("not set") { return nil }
+        return s
+    }
 
     static func localIPv4(_ iface: String) -> String? {
         var addrList: UnsafeMutablePointer<ifaddrs>?

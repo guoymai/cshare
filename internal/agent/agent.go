@@ -22,6 +22,7 @@ import (
 	"github.com/shirou/gopsutil/v4/mem"
 
 	"cshare/internal/discovery"
+	"cshare/internal/hostname"
 	"cshare/internal/proto"
 )
 
@@ -76,7 +77,7 @@ func Run(ctx context.Context, cfg Config) error {
 			return err
 		}
 	}
-	host, _ := os.Hostname()
+	host := hostname.Friendly()
 	name := strings.TrimSpace(cfg.Name)
 	if name == "" {
 		name = host

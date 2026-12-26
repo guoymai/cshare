@@ -64,6 +64,7 @@ cd cshare
 - 菜单里直接看本机角色（**leader 统一调度** / **follower → leader 名称**）、在线节点数、运行 / 排队任务、节点列表（核数 / 槽位 / CPU / 内存）与最近任务
 - 可一键 **打开控制台**（`http://127.0.0.1:7979/`，全局看板，可勾选本机参与调度的 CPU 槽位）、复制局域网看板地址、启动 / 停止 / 重启 master、打开日志（`~/.cshare/app.log`）
 - 退出 app 会自动结束内置 master，不留孤儿进程；若本机已有外部 master 在跑，app 只连看板不再重复启动
+- 节点名自动取可读的主机名：macOS 上若系统 `hostname` 是随机十六进制串（如 `087190f67d18`，由 `kern.hostname` 提供），会自动改用 `LocalHostName`（如 `guoymdeMacBook-Pro`）；也可在终端用 `cshare master --name 自定义名` 手动指定
 
 本机已安装：`~/Applications/cshare-topbar.app`，并把 CLI 拷到 `~/.local/bin/cshare`（终端可直接 `cshare status` / `cshare run -- ...`）。
 重新构建 app + dmg：`./macapp/build.sh`（需要 Xcode 命令行工具；源码在 `macapp/main.swift`、`macapp/Info.plist`、`macapp/cshare.icns`）。

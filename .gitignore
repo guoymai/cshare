@@ -1,5 +1,6 @@
 # local build output
 /bin/
+/macapp/build/
 *.log
 
 # OS junk

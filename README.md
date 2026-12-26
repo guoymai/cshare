@@ -55,6 +55,19 @@ cd cshare
 
 其他机器直接 clone 即可用，**不需要装 Go**：交叉编译好的四平台二进制就在 `dist/`（`cshare-darwin-arm64` / `cshare-darwin-amd64` / `cshare-windows-amd64.exe` / `cshare-linux-amd64`）。改代码后重出 `dist/`：`./build.sh`（需要 Go 1.22+）。
 
+## macOS 菜单栏应用（cshare.app / dmg）
+
+`dist/cshare-macos.dmg` 是 macOS 菜单栏 app 安装包（universal：Intel + Apple Silicon 都能跑），内置 CLI 与 agent。
+把 app 拖进 Applications，双击打开后菜单栏出现 CPU 图标：
+
+- 首次打开弹出「cshare 节点设置」：填 **Master 地址**（`http://192.168.1.20:7979`）、**口令 Token**、**节点名称**（如 `my-mac`）、**并发槽位**（留空 = 核数-1，填 4 = 全核）→ 保存即接入算力池
+- 菜单里看在线状态 / 池 / 槽位占用 / CPU%，可一键 **打开看板**、**打开节点日志**（`~/Library/Logs/cshare-agent.log`）、启动/停止节点、改设置、退出
+- 配置存 `~/.cshare/app.json`；退出 app（或 kill）会自动结束内置 agent，不留孤儿进程
+- 同一台机器不要再同时开终端 agent，否则会出现同名双节点
+
+本机已安装：`/Applications/cshare.app`，并把内置 CLI 链接到 `~/.local/bin/cshare`（可终端直接 `cshare run -- ...`）。
+重新构建 app + dmg：`./macapp/build.sh`（需要 Xcode 命令行工具；源码在 `macapp/main.swift`、`macapp/Info.plist`）。
+
 ## 快速开始（三台机器部署）
 
 > 假设 Mac mini 常开，作为 master（IP 假设为 `192.168.1.20`，改成你实际的；Mac 上看 IP：`ipconfig getifaddr en0`）。
